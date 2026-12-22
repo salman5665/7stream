@@ -649,11 +649,14 @@ class AndroidWakeLockManager:
 
 # ============================================================================
 # 5. Windows 1-Click Direct VLC Protocol Installer (/setup-vlc.bat)
+#    Decodes Chrome/Edge percent-encoded vlc:// URLs (fixes file:///.../http%2F%2F)
+#    and enables smooth 1.5s Wi-Fi network caching in VLC.
 # ============================================================================
 WINDOWS_VLC_SETUP_BAT = r"""@echo off
-title 7Stream - Enable 1-Click Direct VLC on Windows
+title 7Stream - Enable 1-Click Direct VLC on Windows (v2 Fix)
 echo ========================================================
-echo   7Stream Direct VLC Launcher Setup (No Admin Needed!)
+echo   7Stream Direct VLC Launcher Setup v2 (No Admin Needed)
+echo   Fixes Chrome http%%2F%%2F error + Adds Smooth Buffering
 echo   Developed by Salman Sarod
 echo ========================================================
 echo.
@@ -673,11 +676,28 @@ echo Found VLC: "%VLC_EXE%"
 set "HELPER_DIR=%LOCALAPPDATA%\7Stream"
 if not exist "%HELPER_DIR%" mkdir "%HELPER_DIR%"
 
+> "%HELPER_DIR%\open-vlc.ps1" (
+    echo param([string]$Raw^)
+    echo if (-not $Raw^) { exit 1 }
+    echo $u = $Raw -replace '^^vlc://', ''
+    echo $u = $u -replace '^^vlc:', ''
+    echo try { $u = [System.Uri]::UnescapeDataString($u^) } catch {}
+    echo if ($u -match '%%3A^|%%2F' -or $u -match '%%3a^|%%2f'^) {
+    echo     try { $u = [System.Uri]::UnescapeDataString($u^) } catch {}
+    echo }
+    echo $u = $u -replace '^^^(https?^)//+', '$1://'
+    echo $u = $u -replace '^^^(https?^):/+', '$1://'
+    echo $u = $u -replace '^^/+', ''
+    echo if ($u -notmatch '^^https?://'^) { $u = 'http://' + $u }
+    echo $u = $u -replace ' ', '%%20'
+    echo Start-Process -FilePath "__VLC_EXE__" -ArgumentList @('--network-caching=1500', '--file-caching=1500', $u^)
+)
+
+powershell -NoProfile -Command "(Get-Content -Raw '%HELPER_DIR%\open-vlc.ps1').Replace('__VLC_EXE__', '%VLC_EXE%') | Set-Content -Encoding UTF8 '%HELPER_DIR%\open-vlc.ps1'"
+
 > "%HELPER_DIR%\open-vlc.cmd" (
     echo @echo off
-    echo set "U=%%~1"
-    echo set "U=%%U:vlc://=%%"
-    echo start "" "%VLC_EXE%" "%%U%%"
+    echo powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "%HELPER_DIR%\open-vlc.ps1" "%%~1"
 )
 
 reg add "HKCU\Software\Classes\vlc" /ve /d "URL:7Stream VLC Protocol" /f >nul
@@ -686,8 +706,8 @@ reg add "HKCU\Software\Classes\vlc\DefaultIcon" /ve /d "\"%VLC_EXE%\",0" /f >nul
 reg add "HKCU\Software\Classes\vlc\shell\open\command" /ve /d "\"%HELPER_DIR%\open-vlc.cmd\" \"%%1\"" /f >nul
 
 echo.
-echo [SUCCESS] Direct 1-Click VLC launch is now enabled!
-echo Refresh your browser and click VLC on any video in 7Stream.
+echo [SUCCESS] Direct 1-Click VLC launch (v2 Fixed!) is ready!
+echo You can now click VLC on any video in 7Stream.
 echo.
 pause
 """
@@ -1238,7 +1258,7 @@ def render_shell_chrome(active_nav: str, search_val: str = "") -> tuple[str, str
             </div>
             <div class="dlg-sub" id="vlcFileName"></div>
             <div class="dlg-note">
-                On Windows, run the 1-time <b>Enable Direct VLC</b> helper below so clicking VLC launches the desktop app instantly with <b>Dual Audio &amp; Subtitles</b> — or click <b>Open with .m3u</b> with zero setup!
+                If VLC showed an error like <code>file:///.../http%2F%2F...</code>, re-run the updated <b>Enable Direct VLC (.bat)</b> below once to fix it — or click <b>Open with .m3u</b> for instant smooth playback!
             </div>
             <div class="vlc-btns">
                 <a class="vlc-action primary" id="vlcProtoLink" href="#">🚀 Launch VLC Directly (vlc://)</a>
@@ -1382,8 +1402,9 @@ COMMON_JS = """
         }
         if (typeof applyCatalogFilter === "function" && window._activeTab === "watchlist") applyCatalogFilter();
     }
-    // Lightweight single-threaded lazy thumbnail extraction (keeps page load & streaming super fast!)
+    // Only fetch lightweight previews for small MP4/WebM files on Catalog (NEVER choke Wi-Fi with 2GB MKV range seeks!)
     function initLazyThumbnails(delayMs) {
+        if (!window._previewsEnabled) return;
         if (!("IntersectionObserver" in window)) return;
         setTimeout(() => {
             const targets = document.querySelectorAll("img.thumb-frame[data-vsrc]:not(.ready)");
@@ -1404,11 +1425,11 @@ COMMON_JS = """
                     done = true; clearTimeout(timer);
                     try { v.pause(); v.removeAttribute("src"); v.load(); } catch (e) {}
                     busy = false;
-                    setTimeout(next, 120);
+                    setTimeout(next, 200);
                 };
-                const timer = setTimeout(finish, 3500);
+                const timer = setTimeout(finish, 3000);
                 v.onloadeddata = () => {
-                    try { v.currentTime = Math.min(6, (v.duration || 8) * 0.12); }
+                    try { v.currentTime = Math.min(5, (v.duration || 8) * 0.12); }
                     catch (e) { finish(); }
                 };
                 v.onseeked = () => {
@@ -1417,7 +1438,7 @@ COMMON_JS = """
                         c.width = 240;
                         c.height = Math.max(135, Math.round(240 * (v.videoHeight / (v.videoWidth || 16))));
                         c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
-                        img.src = c.toDataURL("image/jpeg", 0.62);
+                        img.src = c.toDataURL("image/jpeg", 0.6);
                         img.classList.add("ready");
                     } catch (e) {}
                     finish();
@@ -1429,9 +1450,9 @@ COMMON_JS = """
                 entries.forEach(en => {
                     if (en.isIntersecting) { obs.unobserve(en.target); queue.push(en.target); next(); }
                 });
-            }, { rootMargin: "80px" });
+            }, { rootMargin: "40px" });
             targets.forEach(t => obs.observe(t));
-        }, delayMs || 250);
+        }, delayMs || 400);
     }
 """
 
@@ -1522,6 +1543,8 @@ def render_catalog_page(
             <span class="pill-div"></span>
             <button class="pill active" data-fmt="" onclick="setFmtFilter('', this)">All Formats</button>
             {fmt_pills}
+            <span class="pill-div"></span>
+            <button class="pill" id="previewToggleBtn" onclick="togglePreviews(this)" title="Load video frame previews (uses extra Wi-Fi)">🖼 Load Previews</button>
         </div>
 
         <section id="recentSection" style="display:none;">
@@ -1590,13 +1613,23 @@ def render_catalog_page(
 
         function posterArt(v) {{
             const bg = "linear-gradient(155deg," + v.c1 + " 0%," + v.c2 + " 62%,#080b12 100%)";
+            const allowPrev = window._previewsEnabled && v.size <= 250 * 1024 * 1024 && (v.ext === "MP4" || v.ext === "WEBM" || v.ext === "MOV");
+            const imgTag = allowPrev ? `<img class="thumb-frame" alt="" data-vsrc="${{v.streamUrl}}#t=5">` : "";
             return `
                 <div class="art-bg" style="background:${{bg}}">
                     <div class="art-monogram" style="color:${{v.c3}}">${{escHtml(v.initials)}}</div>
                 </div>
-                <img class="thumb-frame" alt="" data-vsrc="${{v.streamUrl}}#t=5">
+                ${{imgTag}}
                 <div class="scrim-bot"></div>
             `;
+        }}
+
+        function togglePreviews(btn) {{
+            window._previewsEnabled = !window._previewsEnabled;
+            btn.classList.toggle("active", window._previewsEnabled);
+            btn.innerText = window._previewsEnabled ? "🖼 Previews: ON" : "🖼 Load Previews";
+            applyCatalogFilter();
+            showToast(window._previewsEnabled ? "Loading previews for small MP4/WebM videos..." : "Previews off (fastest load!)");
         }}
 
         function renderRecent() {{
@@ -2029,7 +2062,7 @@ def render_watch_page(video: dict, related: list[dict], same_group: list[dict], 
         <div class="watch-layout">
             <div>
                 <div class="player-band" id="playerBand">
-                    <video id="vid" src="{stream_url}" playsinline preload="metadata" crossorigin="anonymous"></video>
+                    <video id="vid" src="{stream_url}" playsinline preload="auto" crossorigin="anonymous"></video>
                     <div class="player-scrim-top"></div>
                     <div class="player-scrim-bot"></div>
 
@@ -2378,10 +2411,8 @@ def render_watch_page(video: dict, related: list[dict], same_group: list[dict], 
             }}
         }})();
 
-        // Start playback immediately, defer sidebar thumbnails so main video loads with ZERO lag!
+        // Give 100% of phone Wi-Fi bandwidth to the active video (zero competing thumbnail requests!)
         vid.play().catch(() => {{}});
-        vid.addEventListener("canplay", () => initLazyThumbnails(600), {{ once: true }});
-        setTimeout(() => initLazyThumbnails(100), 2500);
     </script>
 </body>
 </html>
@@ -2495,11 +2526,24 @@ class VideoServerManager:
             raise web.HTTPNotFound(text="Video file not found")
         if self.selected_videos is not None and rel_path not in self.selected_videos:
             raise web.HTTPForbidden(text="Video is not selected")
+
+        # Tune TCP socket for smooth, high-throughput HD/4K streaming over Wi-Fi/Hotspot
+        try:
+            sock = request.transport.get_extra_info("socket") if request.transport else None
+            if sock is not None:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
+        except Exception:
+            pass
+
         ext = target.suffix.lower()
         content_type = EXTRA_MIME_TYPES.get(ext) or mimetypes.guess_type(target.name)[0] or "video/mp4"
-        response = web.FileResponse(target)
+        # 1 MB chunk size dramatically increases throughput & eliminates stutter on large MKV/MP4 files
+        response = web.FileResponse(target, chunk_size=1024 * 1024)
         response.content_type = content_type
         response.headers["Accept-Ranges"] = "bytes"
+        response.headers["Cache-Control"] = "no-transform"
+        response.headers["Connection"] = "keep-alive"
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Headers"] = "Range, Content-Type"
         return response
