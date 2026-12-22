@@ -116,6 +116,7 @@ jobs:
               android.permission.WRITE_EXTERNAL_STORAGE=true \
               android.permission.MANAGE_EXTERNAL_STORAGE=true \
               android.permission.READ_MEDIA_VIDEO=true \
+              android.permission.READ_MEDIA_VISUAL_USER_SELECTED=true \
               android.permission.READ_MEDIA_AUDIO=true \
               android.permission.READ_MEDIA_IMAGES=true \
               android.permission.ACCESS_MEDIA_LOCATION=true \
@@ -159,6 +160,7 @@ jobs:
               android.permission.WRITE_EXTERNAL_STORAGE=true \
               android.permission.MANAGE_EXTERNAL_STORAGE=true \
               android.permission.READ_MEDIA_VIDEO=true \
+              android.permission.READ_MEDIA_VISUAL_USER_SELECTED=true \
               android.permission.READ_MEDIA_AUDIO=true \
               android.permission.READ_MEDIA_IMAGES=true \
               android.permission.ACCESS_MEDIA_LOCATION=true \

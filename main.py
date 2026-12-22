@@ -1,13 +1,15 @@
 """
 7Stream - Android Video Streaming Server
-Built with Flet and aiohttp.
+Developed by Salman Sarod
+Built with Flet, flet-permission-handler, and aiohttp.
 Supports direct Mobile Hotspot (offline) and Wi-Fi Router modes.
 """
 
 import asyncio
 import base64
+import hashlib
 import html
-import inspect
+import json
 import mimetypes
 import os
 from pathlib import Path
@@ -26,6 +28,14 @@ from aiohttp import web
 import flet as ft
 import qrcode
 
+# Optional native Flet permission handler (Android / iOS / Windows / Web)
+try:
+    import flet_permission_handler as fph
+    HAS_FPH = True
+except Exception:
+    fph = None
+    HAS_FPH = False
+
 # Platform-specific Linux/Android socket ioctl for SIOCGIFADDR
 try:
     import fcntl
@@ -34,16 +44,22 @@ except ImportError:
 
 SIOCGIFADDR = 0x8915
 
-# Supported video extensions for streaming and playlist generation
+# Actual video file extensions ONLY (excludes audio-only & junk files)
 VIDEO_EXTENSIONS = {
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".ts", ".flv", ".m4v",
     ".3gp", ".wmv", ".m2ts", ".vob", ".ogv", ".mpg", ".mpeg", ".m4p",
     ".mp2", ".mpe", ".mpv", ".m2v", ".divx", ".xvid", ".asf", ".rm",
-    ".rmvb", ".m3u8", ".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg",
-    ".opus",
+    ".rmvb", ".m3u8",
 }
 
-# Ensure comprehensive MIME mappings for mobile and desktop media
+# System / junk directory names to skip during recursive phone video scanning
+SKIP_DIR_NAMES = {
+    "android", "data", "obb", "lost+found", ".thumbnails", ".cache",
+    "cache", "temp", "tmp", "$recycle.bin", "system volume information",
+    "node_modules", ".git", "__pycache__",
+}
+
+# Comprehensive MIME mappings for mobile and desktop video streaming
 EXTRA_MIME_TYPES = {
     ".mp4": "video/mp4",
     ".mkv": "video/x-matroska",
@@ -59,16 +75,10 @@ EXTRA_MIME_TYPES = {
     ".mpeg": "video/mpeg",
     ".m3u": "audio/x-mpegurl",
     ".m3u8": "application/vnd.apple.mpegurl",
-    ".mp3": "audio/mpeg",
-    ".m4a": "audio/mp4",
-    ".aac": "audio/aac",
-    ".flac": "audio/flac",
-    ".wav": "audio/wav",
-    ".ogg": "audio/ogg",
-    ".opus": "audio/opus",
+    ".vtt": "text/vtt",
 }
-for ext, mime in EXTRA_MIME_TYPES.items():
-    mimetypes.add_type(mime, ext)
+for _ext, _mime in EXTRA_MIME_TYPES.items():
+    mimetypes.add_type(_mime, _ext)
 
 
 # ============================================================================
@@ -78,7 +88,6 @@ def generate_qr_base64(data: str, scale: int = 6, border: int = 4) -> str:
     """
     Generates a pure-Python, RFC 2083-compliant PNG image of a QR code
     encoded in Base64. Uses only standard library zlib & struct.
-    Avoids native Pillow / C-extensions that can break Android APK builds.
     """
     qr = qrcode.QRCode(
         version=None,
@@ -99,10 +108,8 @@ def generate_qr_base64(data: str, scale: int = 6, border: int = 4) -> str:
     for row in matrix:
         pixel_row = bytearray()
         for cell in row:
-            # 0 for black module, 255 for white background
             val = 0 if cell else 255
             pixel_row.extend([val] * scale)
-        # In PNG, each scanline begins with a filter-type byte (0 = None)
         scanline = b"\x00" + bytes(pixel_row)
         for _ in range(scale):
             raw_rows.append(scanline)
@@ -116,7 +123,6 @@ def generate_qr_base64(data: str, scale: int = 6, border: int = 4) -> str:
         return length + chunk_type + chunk_payload + crc
 
     png_bytes = bytearray(b"\x89PNG\r\n\x1a\n")
-    # IHDR chunk: width (4), height (4), bit_depth (1=8), color_type (1=0 grayscale)
     ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     png_bytes.extend(make_chunk(b"IHDR", ihdr_data))
     png_bytes.extend(make_chunk(b"IDAT", compressed_data))
@@ -129,7 +135,6 @@ def generate_qr_base64(data: str, scale: int = 6, border: int = 4) -> str:
 # 2. Offline Network Interface & IP Detection Engine
 # ============================================================================
 def get_interface_ip_ioctl(ifname: str) -> str | None:
-    """Reads interface IP using Linux / Android SIOCGIFADDR ioctl."""
     if not fcntl:
         return None
     try:
@@ -147,7 +152,6 @@ def get_interface_ip_ioctl(ifname: str) -> str | None:
 
 
 def get_ips_from_ip_command() -> dict[str, str]:
-    """Inspects network interfaces using 'ip -4 -o addr' or 'ifconfig' fallback."""
     ip_map: dict[str, str] = {}
     try:
         output = subprocess.check_output(
@@ -159,8 +163,7 @@ def get_ips_from_ip_command() -> dict[str, str]:
             parts = line.strip().split()
             if len(parts) >= 4:
                 ifname = parts[1].split("@")[0]
-                ip_cidr = parts[3]
-                ip = ip_cidr.split("/")[0]
+                ip = parts[3].split("/")[0]
                 if not ip.startswith("127."):
                     ip_map[ifname] = ip
     except Exception:
@@ -188,9 +191,7 @@ def get_ips_from_ip_command() -> dict[str, str]:
 
 
 def get_all_host_ips() -> list[str]:
-    """Gathers all available non-loopback IPv4 addresses on this device."""
     ips = []
-    # Method A: socket.getaddrinfo
     try:
         for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = item[4][0]
@@ -198,8 +199,6 @@ def get_all_host_ips() -> list[str]:
                 ips.append(ip)
     except Exception:
         pass
-
-    # Method B: socket.gethostbyname_ex
     try:
         _, _, host_ips = socket.gethostbyname_ex(socket.gethostname())
         for ip in host_ips:
@@ -207,41 +206,25 @@ def get_all_host_ips() -> list[str]:
                 ips.append(ip)
     except Exception:
         pass
-
-    # Method C: Subprocess check
-    cmd_ips = get_ips_from_ip_command()
-    for ip in cmd_ips.values():
+    for ip in get_ips_from_ip_command().values():
         if ip not in ips:
             ips.append(ip)
-
     return ips
 
 
 def get_hotspot_ip() -> str:
-    """
-    Detects the phone's IP address when running as a Mobile Hotspot.
-    Works 100% offline without mobile data or internet access.
-    """
     hotspot_interfaces = ["ap0", "swlan0", "wlan1", "rndis0", "wlan0", "tether"]
-
-    # 1. Direct Linux / Android ioctl inspection
     for iface in hotspot_interfaces:
         ip = get_interface_ip_ioctl(iface)
         if ip:
             return ip
-
-    # 2. Command output inspection
     cmd_map = get_ips_from_ip_command()
     for iface in hotspot_interfaces:
         if iface in cmd_map:
             return cmd_map[iface]
-
-    # 3. Check for typical Android tethering subnet (192.168.43.x)
     for ip in get_all_host_ips():
         if ip.startswith("192.168.43."):
             return ip
-
-    # 4. UDP probe targeting local tethering broadcast
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("192.168.43.255", 1))
@@ -251,30 +234,19 @@ def get_hotspot_ip() -> str:
             return ip
     except Exception:
         pass
-
-    # 5. Standard Android hotspot default gateway
     return "192.168.43.1"
 
 
 def get_wifi_ip() -> str:
-    """
-    Detects the local IP address when connected to a standard Wi-Fi router.
-    """
     wifi_interfaces = ["wlan0", "eth0", "en0", "wlan1"]
-
-    # 1. Direct ioctl
     for iface in wifi_interfaces:
         ip = get_interface_ip_ioctl(iface)
         if ip:
             return ip
-
-    # 2. Command output
     cmd_map = get_ips_from_ip_command()
     for iface in wifi_interfaces:
         if iface in cmd_map:
             return cmd_map[iface]
-
-    # 3. Local subnet UDP probe (works offline without internet)
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("10.255.255.255", 1))
@@ -284,8 +256,6 @@ def get_wifi_ip() -> str:
             return ip
     except Exception:
         pass
-
-    # 4. External DNS probe fallback
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("1.1.1.1", 80))
@@ -295,82 +265,235 @@ def get_wifi_ip() -> str:
             return ip
     except Exception:
         pass
-
-    # 5. Generic host IP probe
     all_ips = get_all_host_ips()
-    # Filter out hotspot 192.168.43.x if possible
     wifi_candidates = [ip for ip in all_ips if not ip.startswith("192.168.43.")]
     if wifi_candidates:
         return wifi_candidates[0]
     if all_ips:
         return all_ips[0]
-
     return "127.0.0.1"
 
 
 def detect_ip(mode: str) -> str:
-    """Returns detected IP for either 'hotspot' or 'wifi' mode."""
-    if mode == "hotspot":
-        return get_hotspot_ip()
-    return get_wifi_ip()
+    return get_hotspot_ip() if mode == "hotspot" else get_wifi_ip()
+
+
+def is_android_device() -> bool:
+    return Path("/storage/emulated/0").exists()
 
 
 def get_default_media_dir() -> str:
-    """Returns the default directory for media files on Android or Desktop."""
-    android_candidates = [
-        Path("/storage/emulated/0/Movies"),
-        Path("/storage/emulated/0/Download"),
-        Path("/sdcard/Movies"),
-        Path("/sdcard/Download"),
-    ]
-    for p in android_candidates:
-        if p.exists() and p.is_dir():
-            return str(p)
-
-    if Path("/storage/emulated/0").exists():
-        movies_dir = Path("/storage/emulated/0/Movies")
-        try:
-            movies_dir.mkdir(parents=True, exist_ok=True)
-            return str(movies_dir)
-        except Exception:
-            pass
+    if is_android_device():
+        for cand in [
+            Path("/storage/emulated/0/Movies"),
+            Path("/storage/emulated/0/Download"),
+            Path("/storage/emulated/0"),
+        ]:
+            if cand.exists() and cand.is_dir():
+                return str(cand)
+        return "/storage/emulated/0"
 
     home = Path.home()
     for folder_name in ["Videos", "Movies", "Downloads"]:
         cand = home / folder_name
         if cand.exists() and cand.is_dir():
             return str(cand)
-
     return str(home)
 
 
 # ============================================================================
-# 3. HTML Directory Listing & Streaming Web UI
+# 3. Media Discovery & Metadata Parser
 # ============================================================================
+POSTER_PALETTES = [
+    ("#1e1b4b", "#7c2d12", "#f59e0b"),
+    ("#0f172a", "#1e3a8a", "#38bdf8"),
+    ("#1a0b2e", "#581c87", "#c084fc"),
+    ("#052e16", "#14532d", "#34d399"),
+    ("#2a0a18", "#881337", "#fb7185"),
+    ("#1c1917", "#44403c", "#fbbf24"),
+    ("#082f49", "#155e75", "#22d3ee"),
+    ("#171717", "#7f1d1d", "#f87171"),
+]
+
+
 def format_size(bytes_num: int) -> str:
-    """Formats raw byte counts into human-readable strings."""
     if bytes_num < 1024:
         return f"{bytes_num} B"
-    elif bytes_num < 1024 * 1024:
+    if bytes_num < 1024 * 1024:
         return f"{bytes_num / 1024:.1f} KB"
-    elif bytes_num < 1024 * 1024 * 1024:
+    if bytes_num < 1024 * 1024 * 1024:
         return f"{bytes_num / (1024 * 1024):.1f} MB"
+    return f"{bytes_num / (1024 * 1024 * 1024):.2f} GB"
+
+
+def format_short_size(bytes_num: int) -> str:
+    if bytes_num >= 1024 * 1024 * 1024:
+        return f"{bytes_num / (1024 * 1024 * 1024):.1f} GB"
+    if bytes_num >= 1024 * 1024:
+        return f"{int(round(bytes_num / (1024 * 1024)))} MB"
+    return format_size(bytes_num)
+
+
+def parse_video_meta(filename: str, size_bytes: int, mtime: float, url_rel: str) -> dict:
+    """Extracts clean display title, quality, year, season/episode, and language badges from filename."""
+    stem = Path(filename).stem
+    ext = Path(filename).suffix.lower().lstrip(".") or "mp4"
+    lower = stem.lower()
+
+    # Quality detection
+    quality = ""
+    if re.search(r"\b(2160p|4k|uhd)\b", lower):
+        quality = "4K"
+    elif re.search(r"\b(1080p|fhd)\b", lower):
+        quality = "1080p"
+    elif re.search(r"\b(720p|hdrip|hd)\b", lower):
+        quality = "720p"
+    elif re.search(r"\b(480p|sd)\b", lower):
+        quality = "480p"
+    elif re.search(r"\bimax\b", lower):
+        quality = "IMAX"
+    elif re.search(r"\b(hdcam|camrip|cam)\b", lower):
+        quality = "HDCAM"
+
+    # Season / Episode badge
+    ep_badge = ""
+    m_ep = re.search(r"\b(S\d{1,2}\s*[-–]?\s*(?:E\d{1,3}|S\d{1,2}|EP\s?\d{1,3}))\b", stem, re.IGNORECASE)
+    if m_ep:
+        ep_badge = re.sub(r"\s+", "", m_ep.group(1)).upper()
     else:
-        return f"{bytes_num / (1024 * 1024 * 1024):.2f} GB"
+        m_s = re.search(r"\b(S\d{2})\b", stem, re.IGNORECASE)
+        if m_s:
+            ep_badge = m_s.group(1).upper()
+
+    # Year detection
+    m_yr = re.search(r"\b((?:19|20)\d{2})\b", stem)
+    year = m_yr.group(1) if m_yr else time.strftime("%Y", time.localtime(mtime)) if mtime else ""
+
+    # Language chips
+    lang_map = [
+        ("hindi", "HI"), ("hin", "HI"),
+        ("english", "EN"), ("eng", "EN"),
+        ("tamil", "TA"), ("tam", "TA"),
+        ("telugu", "TE"), ("tel", "TE"),
+        ("malayalam", "ML"), ("mal", "ML"),
+        ("kannada", "KN"), ("kan", "KN"),
+        ("korean", "KO"), ("japanese", "JA"),
+        ("spanish", "ES"), ("french", "FR"),
+        ("gujarati", "GU"), ("punjabi", "PA"),
+        ("dual", "DUAL"),
+    ]
+    langs = []
+    for kw, code in lang_map:
+        if re.search(rf"\b{kw}\b", lower) and code not in langs:
+            langs.append(code)
+        if len(langs) >= 4:
+            break
+
+    # Clean display title
+    clean_title = re.sub(r"[\._]+", " ", stem)
+    clean_title = re.sub(
+        r"\b(2160p|1080p|720p|480p|4k|uhd|web-?dl|webrip|bluray|brrip|hdrip|dvdrip|x264|x265|hevc|h\.?264|h\.?265|aac|ac3|ddp5\.1|10bit|dual\s*audio)\b.*$",
+        "",
+        clean_title,
+        flags=re.IGNORECASE,
+    ).strip(" -–_()[]")
+    if not clean_title or len(clean_title) < 2:
+        clean_title = re.sub(r"[\._]+", " ", stem).strip()
+
+    # Poster color palette (deterministic from filename)
+    digest = int(hashlib.md5(url_rel.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
+    c1, c2, c3 = POSTER_PALETTES[digest % len(POSTER_PALETTES)]
+    words = [w[0].upper() for w in re.findall(r"[A-Za-z0-9]+", clean_title)[:2]]
+    initials = "".join(words) if words else "7S"
+
+    parent_rel = str(Path(url_rel).parent).replace("\\", "/")
+    folder_name = Path(parent_rel).name if parent_rel and parent_rel != "." else "Videos"
+
+    return {
+        "filename": filename,
+        "title": clean_title,
+        "ext": ext.upper(),
+        "quality": quality,
+        "quality_color": (
+            "#0284c7" if quality in ("4K", "IMAX")
+            else "#16a34a" if quality == "1080p"
+            else "#d97706" if quality in ("720p", "HDCAM")
+            else "#dc2626" if size_bytes >= 1024 * 1024 * 1024
+            else "#334155"
+        ),
+        "ep_badge": ep_badge,
+        "year": year,
+        "langs": langs,
+        "size": size_bytes,
+        "size_str": format_size(size_bytes),
+        "size_short": format_short_size(size_bytes),
+        "mtime": mtime,
+        "mtime_str": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "",
+        "url_rel": url_rel,
+        "folder": folder_name,
+        "folder_rel": "" if parent_rel == "." else parent_rel,
+        "c1": c1,
+        "c2": c2,
+        "c3": c3,
+        "initials": initials,
+    }
 
 
 def srt_to_vtt(srt_content: str) -> str:
-    """Converts SubRip (.srt) subtitles into WebVTT (.vtt) format for HTML5 video."""
     lines = ["WEBVTT", ""]
-    # Replace comma in timestamps: 00:01:20,123 -> 00:01:20.123
     cleaned = re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", srt_content)
     lines.append(cleaned)
     return "\n".join(lines)
 
 
-class AndroidWakeLockManager:
-    """Acquires a PARTIAL_WAKE_LOCK and High-Perf WifiLock on Android so streaming continues when minimized or locked."""
+def scan_videos_recursive(base_dir: Path, selected_videos: set[str] | None = None, max_depth: int = 5) -> list[dict]:
+    """Recursively scans ONLY actual video files, skipping hidden and Android system/junk folders."""
+    results = []
+    if not base_dir or not base_dir.exists():
+        return results
 
+    base_resolved = base_dir.resolve()
+    base_parts = len(base_resolved.parts)
+
+    try:
+        for root, dirs, files in os.walk(base_resolved, topdown=True, followlinks=False):
+            current_depth = len(Path(root).parts) - base_parts
+            if current_depth >= max_depth:
+                dirs[:] = []
+            else:
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if not d.startswith(".") and d.lower() not in SKIP_DIR_NAMES
+                )
+            for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
+                ext = Path(fname).suffix.lower()
+                if ext not in VIDEO_EXTENSIONS:
+                    continue
+                full_p = Path(root) / fname
+                try:
+                    rel = full_p.relative_to(base_resolved)
+                    url_rel = str(rel).replace("\\", "/")
+                    if selected_videos is not None and url_rel not in selected_videos:
+                        continue
+                    stat = full_p.stat()
+                    results.append(parse_video_meta(fname, stat.st_size, stat.st_mtime, url_rel))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return results
+
+
+def count_videos_in_dir(d_path: Path) -> int:
+    return len(scan_videos_recursive(d_path))
+
+
+# ============================================================================
+# 4. Android WakeLock (Safe No-Op when pyjnius is absent)
+# ============================================================================
+class AndroidWakeLockManager:
     def __init__(self):
         self.wake_lock = None
         self.wifi_lock = None
@@ -387,6 +510,7 @@ class AndroidWakeLockManager:
                 pass
             for act_class in [
                 "org.kivy.android.PythonActivity",
+                "com.salmansarod.sevenstream.MainActivity",
                 "com.sevenstream.app.MainActivity",
                 "io.flutter.embedding.android.FlutterActivity",
             ]:
@@ -406,7 +530,6 @@ class AndroidWakeLockManager:
             if app:
                 from jnius import autoclass
                 Context = autoclass("android.content.Context")
-                # 1. CPU WakeLock (PARTIAL_WAKE_LOCK = 1)
                 try:
                     pm = app.getSystemService(Context.POWER_SERVICE)
                     self.wake_lock = pm.newWakeLock(1, "7Stream::BackgroundStreaming")
@@ -414,8 +537,6 @@ class AndroidWakeLockManager:
                         self.wake_lock.acquire()
                 except Exception:
                     pass
-
-                # 2. Wi-Fi Lock (WIFI_MODE_FULL_HIGH_PERF = 3)
                 try:
                     wm = app.getSystemService(Context.WIFI_SERVICE)
                     self.wifi_lock = wm.createWifiLock(3, "7Stream::WifiLock")
@@ -433,7 +554,6 @@ class AndroidWakeLockManager:
         except Exception:
             pass
         self.wake_lock = None
-
         try:
             if self.wifi_lock and hasattr(self.wifi_lock, "isHeld") and self.wifi_lock.isHeld():
                 self.wifi_lock.release()
@@ -442,1141 +562,1745 @@ class AndroidWakeLockManager:
         self.wifi_lock = None
 
 
-def count_videos_in_dir(d_path: Path) -> int:
-    """Quickly counts video files directly in or inside d_path."""
-    count = 0
-    try:
-        for root, dirs, files in os.walk(d_path):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-            for f in files:
-                if Path(f).suffix.lower() in VIDEO_EXTENSIONS:
-                    count += 1
-    except Exception:
-        pass
-    return count
+# ============================================================================
+# 5. HDPlay4u-Inspired Offline Web UI (Catalog + Dedicated Watch Page Player)
+# ============================================================================
+COMMON_CSS = """
+    :root {
+        --bg: #0a0c12;
+        --bg-elev: #0f131d;
+        --surface: #131722;
+        --surface-2: #191f2e;
+        --border: #1f273a;
+        --border-hi: #33405c;
+        --accent: #f59e0b;
+        --accent-hi: #fbbf24;
+        --brand-red: #ef4444;
+        --text: #f4f6fb;
+        --muted: #8b95ad;
+        --green: #10b981;
+        --blue: #38bdf8;
+        --rail-w: 60px;
+        --header-h: 62px;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+        background: var(--bg);
+        color: var(--text);
+        font-family: "Inter", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+        min-height: 100vh;
+        overflow-x: hidden;
+    }
+    a { color: inherit; text-decoration: none; }
+    button { font-family: inherit; cursor: pointer; }
+
+    /* Top Header */
+    .topbar {
+        position: fixed; top: 0; left: 0; right: 0; height: var(--header-h);
+        background: rgba(10, 12, 18, 0.94);
+        backdrop-filter: blur(12px);
+        border-bottom: 1px solid var(--border);
+        display: flex; align-items: center; gap: 16px;
+        padding: 0 18px 0 12px; z-index: 60;
+    }
+    .menu-btn {
+        width: 38px; height: 38px; border-radius: 10px;
+        background: transparent; border: none; color: var(--muted);
+        display: flex; align-items: center; justify-content: center;
+        flex-shrink: 0; transition: all .18s;
+    }
+    .menu-btn:hover { background: var(--surface-2); color: #fff; }
+    .brand {
+        display: flex; align-items: center; gap: 2px;
+        font-weight: 900; font-size: 1.25rem; letter-spacing: -0.04em;
+        white-space: nowrap; flex-shrink: 0;
+        padding: 2px 8px;
+        border-left: 2px solid var(--brand-red);
+        border-right: 2px solid var(--accent);
+        border-radius: 4px;
+    }
+    .brand .b-red { color: var(--brand-red); }
+    .brand .b-white { color: #ffffff; }
+    .brand .b-amber { color: var(--accent); }
+
+    .search-wrap {
+        flex: 1; max-width: 680px; margin: 0 auto; position: relative;
+    }
+    .search-input {
+        width: 100%; height: 42px;
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 999px; color: #fff;
+        padding: 0 46px 0 42px; font-size: 0.92rem; outline: none;
+        transition: border-color .18s, background .18s;
+    }
+    .search-input::placeholder { color: var(--muted); }
+    .search-input:focus { border-color: var(--accent); background: var(--surface-2); }
+    .search-ic {
+        position: absolute; left: 15px; top: 50%; transform: translateY(-50%);
+        color: var(--muted); pointer-events: none; display: flex;
+    }
+    .search-kbd {
+        position: absolute; right: 14px; top: 50%; transform: translateY(-50%);
+        background: var(--surface-2); border: 1px solid var(--border-hi);
+        color: var(--muted); font-size: 0.72rem; font-weight: 700;
+        padding: 2px 7px; border-radius: 6px; pointer-events: none;
+    }
+    .header-cta {
+        display: inline-flex; align-items: center; gap: 7px;
+        background: var(--accent); color: #111;
+        font-weight: 800; font-size: 0.82rem;
+        padding: 9px 15px; border-radius: 999px;
+        white-space: nowrap; flex-shrink: 0; border: none;
+        transition: transform .15s, background .15s;
+    }
+    .header-cta:hover { background: var(--accent-hi); transform: translateY(-1px); }
+
+    /* Left Slim Icon Rail */
+    .rail {
+        position: fixed; top: var(--header-h); left: 0; bottom: 0;
+        width: var(--rail-w); background: var(--bg-elev);
+        border-right: 1px solid var(--border);
+        display: flex; flex-direction: column; padding: 12px 9px; gap: 6px;
+        z-index: 55; overflow: hidden; transition: width .22s ease;
+    }
+    .rail.expanded { width: 210px; box-shadow: 8px 0 32px rgba(0,0,0,0.55); }
+    .rail-item {
+        display: flex; align-items: center; gap: 13px;
+        height: 42px; padding: 0 10px; border-radius: 12px;
+        color: var(--muted); font-size: 0.88rem; font-weight: 600;
+        white-space: nowrap; transition: all .16s;
+        flex-shrink: 0; border: none; background: transparent; text-align: left;
+    }
+    .rail-item svg { width: 20px; height: 20px; flex-shrink: 0; }
+    .rail-item:hover { background: var(--surface-2); color: #fff; }
+    .rail-item.active {
+        background: var(--accent); color: #111; font-weight: 800;
+        box-shadow: 0 4px 16px rgba(245, 158, 11, 0.35);
+    }
+    .rail-sep { height: 1px; background: var(--border); margin: 8px 4px; flex-shrink: 0; }
+    .rail-label { opacity: 0; transition: opacity .15s; overflow: hidden; }
+    .rail.expanded .rail-label { opacity: 1; }
+    .rail-backdrop {
+        display: none; position: fixed; inset: var(--header-h) 0 0 0;
+        background: rgba(0,0,0,0.6); z-index: 50;
+    }
+    .rail-backdrop.show { display: block; }
+
+    /* Main Shell */
+    .shell {
+        margin-top: var(--header-h);
+        margin-left: var(--rail-w);
+        padding: 18px 24px 36px;
+        min-height: calc(100vh - var(--header-h));
+        display: flex; flex-direction: column;
+    }
+
+    /* Filter Pill Bar */
+    .pill-bar {
+        display: flex; align-items: center; gap: 8px;
+        overflow-x: auto; padding-bottom: 10px; margin-bottom: 14px;
+        scrollbar-width: none;
+    }
+    .pill-bar::-webkit-scrollbar { display: none; }
+    .pill {
+        background: var(--surface); border: 1px solid var(--border);
+        color: #cbd5e1; padding: 7px 15px; border-radius: 999px;
+        font-size: 0.82rem; font-weight: 600; white-space: nowrap;
+        flex-shrink: 0; transition: all .15s;
+    }
+    .pill:hover { border-color: var(--border-hi); color: #fff; background: var(--surface-2); }
+    .pill.active {
+        background: var(--accent); color: #111; border-color: var(--accent); font-weight: 800;
+    }
+    .pill-div {
+        width: 1px; height: 22px; background: var(--border); flex-shrink: 0; margin: 0 2px;
+    }
+
+    /* Section Headers */
+    .sec-head {
+        display: flex; align-items: baseline; justify-content: space-between;
+        margin: 8px 0 14px; gap: 12px;
+    }
+    .sec-title {
+        font-size: 1.28rem; font-weight: 800; letter-spacing: -0.02em; color: #fff;
+    }
+    .sec-title.sm { font-size: 1rem; color: #e2e8f0; }
+    .sec-count { font-size: 0.84rem; color: var(--muted); font-weight: 600; }
+
+    /* Recent 16:9 Strip */
+    .recent-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+        gap: 14px; margin-bottom: 24px;
+    }
+    .wide-card {
+        display: block; transition: transform .18s ease;
+    }
+    .wide-card:hover { transform: translateY(-2px); }
+    .wide-thumb {
+        position: relative; width: 100%; aspect-ratio: 16 / 9;
+        border-radius: 12px; overflow: hidden;
+        border: 1px solid var(--border);
+        background: #141926;
+    }
+    .wide-card:hover .wide-thumb { border-color: var(--accent); }
+    .wide-title {
+        margin-top: 7px; font-size: 0.88rem; font-weight: 700;
+        color: #f4f6fb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+
+    /* 2:3 Portrait Poster Grid */
+    .poster-grid {
+        display: grid;
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        gap: 16px;
+    }
+    .p-card {
+        display: flex; flex-direction: column; min-width: 0;
+    }
+    .p-poster {
+        position: relative; width: 100%; aspect-ratio: 2 / 3;
+        border-radius: 12px; overflow: hidden;
+        border: 1px solid var(--border);
+        background: #131722;
+        display: block;
+        transition: border-color .18s, box-shadow .18s;
+    }
+    .p-card:hover .p-poster {
+        border-color: var(--accent);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    }
+
+    /* Art Backdrop inside Poster / Thumbnails */
+    .art-bg {
+        position: absolute; inset: 0;
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        padding: 16px; text-align: center; overflow: hidden;
+    }
+    .art-bg::before {
+        content: ""; position: absolute; inset: 0;
+        background:
+            radial-gradient(circle at 80% 15%, rgba(255,255,255,0.16), transparent 45%),
+            linear-gradient(180deg, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.35) 55%, rgba(0,0,0,0.88) 100%);
+        pointer-events: none;
+    }
+    .art-monogram {
+        position: relative; z-index: 1;
+        font-size: 2.8rem; font-weight: 900; letter-spacing: -0.05em;
+        color: rgba(255,255,255,0.92); text-shadow: 0 6px 24px rgba(0,0,0,0.55);
+        line-height: 1;
+    }
+    .art-name {
+        position: relative; z-index: 1; margin-top: 10px;
+        font-size: 0.78rem; font-weight: 700; color: rgba(255,255,255,0.82);
+        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+        overflow: hidden; line-height: 1.25;
+    }
+    .thumb-frame {
+        position: absolute; inset: 0; width: 100%; height: 100%;
+        object-fit: cover; z-index: 1; opacity: 0; transition: opacity .35s ease;
+    }
+    .thumb-frame.ready { opacity: 1; }
+    .scrim-bot {
+        position: absolute; left: 0; right: 0; bottom: 0; height: 55%;
+        background: linear-gradient(180deg, transparent 0%, rgba(8,10,16,0.92) 100%);
+        z-index: 2; pointer-events: none;
+    }
+
+    /* Overlay Badges on Cards */
+    .ov-tl {
+        position: absolute; top: 8px; left: 8px; z-index: 3;
+        background: #0284c7; color: #fff;
+        font-size: 0.64rem; font-weight: 800; letter-spacing: 0.04em;
+        padding: 3px 6px; border-radius: 5px; text-transform: uppercase;
+    }
+    .ov-tr {
+        position: absolute; top: 8px; right: 8px; z-index: 3;
+        color: #fff; font-size: 0.64rem; font-weight: 800;
+        padding: 3px 7px; border-radius: 5px;
+    }
+    .ov-bl {
+        position: absolute; left: 8px; right: 8px; bottom: 8px; z-index: 3;
+        display: flex; flex-direction: column; gap: 4px; align-items: flex-start;
+    }
+    .ov-ep {
+        background: var(--accent); color: #111;
+        font-size: 0.62rem; font-weight: 900; padding: 2px 6px; border-radius: 4px;
+        max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .ov-chips { display: flex; flex-wrap: wrap; gap: 3px; }
+    .chip-dark {
+        background: rgba(10, 12, 18, 0.82); color: #f1f5f9;
+        border: 1px solid rgba(255,255,255,0.16);
+        font-size: 0.59rem; font-weight: 800; padding: 2px 5px; border-radius: 4px;
+        letter-spacing: 0.03em;
+    }
+    .ov-br {
+        position: absolute; right: 7px; bottom: 7px; z-index: 3;
+        background: rgba(0,0,0,0.82); color: #fff;
+        font-size: 0.66rem; font-weight: 700; padding: 2px 6px; border-radius: 5px;
+    }
+
+    /* Hover Play Circle */
+    .hover-play {
+        position: absolute; inset: 0; z-index: 4;
+        display: flex; align-items: center; justify-content: center;
+        background: rgba(0,0,0,0.38); opacity: 0; transition: opacity .18s;
+    }
+    .p-poster:hover .hover-play, .wide-thumb:hover .hover-play { opacity: 1; }
+    .hover-play-btn {
+        width: 50px; height: 50px; border-radius: 50%;
+        background: var(--accent); color: #111;
+        display: flex; align-items: center; justify-content: center;
+        box-shadow: 0 6px 22px rgba(245,158,11,0.5);
+    }
+
+    /* Below-Card Metadata & Quick Actions */
+    .p-meta { padding-top: 8px; }
+    .p-title {
+        font-size: 0.88rem; font-weight: 700; color: #f4f6fb;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .p-sub {
+        margin-top: 2px; font-size: 0.76rem; color: var(--muted);
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .p-actions {
+        margin-top: 7px; display: flex; gap: 5px; align-items: center;
+    }
+    .mini-btn {
+        height: 26px; padding: 0 8px; border-radius: 6px;
+        background: var(--surface); border: 1px solid var(--border);
+        color: #cbd5e1; font-size: 0.69rem; font-weight: 700;
+        display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+        transition: all .15s;
+    }
+    .mini-btn:hover { background: var(--surface-2); color: #fff; border-color: var(--border-hi); }
+    .mini-btn.vlc { color: #fb923c; border-color: rgba(249,115,22,0.35); background: rgba(249,115,22,0.1); }
+    .mini-btn.vlc:hover { background: rgba(249,115,22,0.25); color: #ffedd5; }
+    .mini-btn.play { background: var(--accent); color: #111; border-color: var(--accent); flex: 1; }
+    .mini-btn.play:hover { background: var(--accent-hi); }
+    .mini-btn.saved { color: var(--accent); border-color: rgba(245,158,11,0.5); }
+
+    /* Pagination */
+    .pager {
+        display: flex; align-items: center; justify-content: center;
+        gap: 8px; margin: 28px 0 12px; flex-wrap: wrap;
+    }
+    .pg-btn {
+        min-width: 36px; height: 36px; padding: 0 12px;
+        border-radius: 999px; background: var(--surface);
+        border: 1px solid var(--border); color: #cbd5e1;
+        font-size: 0.84rem; font-weight: 700;
+        display: inline-flex; align-items: center; justify-content: center;
+        transition: all .15s;
+    }
+    .pg-btn:hover:not(:disabled) { border-color: var(--border-hi); color: #fff; }
+    .pg-btn.active { background: var(--accent); border-color: var(--accent); color: #111; }
+    .pg-btn:disabled { opacity: 0.35; cursor: default; }
+
+    /* Empty State */
+    .empty-box {
+        background: var(--surface); border: 1px dashed var(--border-hi);
+        border-radius: 16px; padding: 48px 20px; text-align: center;
+        color: var(--muted); line-height: 1.7;
+    }
+    .empty-box h3 { color: #fff; margin-bottom: 6px; font-size: 1.05rem; }
+
+    /* Footer */
+    footer.site-foot {
+        margin-top: auto; padding-top: 22px;
+        border-top: 1px solid var(--border);
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 14px; flex-wrap: wrap; font-size: 0.8rem; color: var(--muted);
+    }
+    .foot-badges { display: flex; gap: 8px; flex-wrap: wrap; }
+    .foot-badge {
+        background: var(--surface); border: 1px solid var(--border);
+        padding: 4px 10px; border-radius: 999px; font-size: 0.74rem; color: #cbd5e1;
+    }
+
+    /* VLC Helper Modal */
+    .modal-bg {
+        display: none; position: fixed; inset: 0;
+        background: rgba(0, 0, 0, 0.78); backdrop-filter: blur(6px);
+        z-index: 120; align-items: center; justify-content: center; padding: 18px;
+    }
+    .modal-bg.open { display: flex; }
+    .vlc-card {
+        background: var(--surface); border: 1px solid var(--border-hi);
+        border-radius: 16px; max-width: 460px; width: 100%; padding: 22px;
+        box-shadow: 0 20px 60px rgba(0,0,0,0.75);
+    }
+    .vlc-head {
+        display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;
+    }
+    .vlc-title { font-size: 1.05rem; font-weight: 800; color: #fff; display: flex; align-items: center; gap: 8px; }
+    .vlc-close {
+        background: var(--surface-2); border: 1px solid var(--border);
+        color: var(--muted); width: 32px; height: 32px; border-radius: 8px; font-size: 18px;
+    }
+    .vlc-close:hover { color: #fff; }
+    .vlc-name {
+        font-size: 0.84rem; color: var(--accent); font-weight: 700;
+        margin-bottom: 10px; word-break: break-word;
+    }
+    .vlc-note { font-size: 0.82rem; color: #cbd5e1; line-height: 1.5; margin-bottom: 14px; }
+    .vlc-btns { display: flex; flex-direction: column; gap: 8px; }
+    .vlc-action {
+        height: 40px; border-radius: 10px; border: 1px solid var(--border);
+        background: var(--surface-2); color: #fff; font-weight: 700; font-size: 0.85rem;
+        display: flex; align-items: center; justify-content: center; gap: 8px;
+    }
+    .vlc-action.primary { background: #f97316; border-color: #f97316; color: #111; }
+    .vlc-action.primary:hover { background: #fb923c; }
+    .vlc-action:hover { border-color: var(--border-hi); }
+
+    /* Toast */
+    .toast {
+        position: fixed; bottom: 24px; left: 50%;
+        transform: translateX(-50%) translateY(90px);
+        background: #182032; border: 1px solid var(--accent);
+        color: #fff; font-size: 0.84rem; font-weight: 700;
+        padding: 10px 20px; border-radius: 999px;
+        opacity: 0; transition: all .25s ease; z-index: 200;
+        box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+        max-width: 90vw; text-align: center;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 1280px) {
+        .poster-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    }
+    @media (max-width: 1040px) {
+        .poster-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    @media (max-width: 860px) {
+        .rail {
+            transform: translateX(-100%); width: 220px;
+            transition: transform .22s ease;
+        }
+        .rail.expanded { transform: translateX(0); }
+        .rail .rail-label { opacity: 1; }
+        .shell { margin-left: 0; padding: 14px 14px 32px; }
+        .search-kbd { display: none; }
+        .header-cta span.cta-txt { display: none; }
+        .poster-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+    }
+    @media (max-width: 540px) {
+        .topbar { gap: 8px; padding: 0 10px; }
+        .brand { font-size: 1.05rem; }
+        .search-input { height: 38px; font-size: 0.82rem; padding: 0 14px 0 36px; }
+        .poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+        .recent-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    }
+"""
+
+ICONS_SVG = {
+    "menu": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>',
+    "home": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-9"/></svg>',
+    "clock": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    "film": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 12h18"/></svg>',
+    "folder": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    "bookmark": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z"/></svg>',
+    "playlist": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h12M4 12h12M4 18h8"/><path d="M17 13l5 3-5 3z"/></svg>',
+    "search": '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>',
+    "play": '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4v16l13-8z"/></svg>',
+    "pause": '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>',
+    "back": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
+    "share": '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/></svg>',
+    "lock": '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
+    "vol": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a9.5 9.5 0 0 1 0 14"/></svg>',
+    "mute": '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>',
+    "pip": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="11" y="11" width="8" height="6" rx="1" fill="currentColor"/></svg>',
+    "fit": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h4M7 9v4M17 15h-4M17 15v-4"/></svg>',
+    "fs": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
+    "mic": '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M8 22h8"/></svg>',
+    "cc": '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 10a2 2 0 1 0 0 4M17 10a2 2 0 1 0 0 4"/></svg>',
+    "dl": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>',
+    "back10": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>',
+    "fwd10": '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>',
+}
 
 
-def render_html_page(
-    base_dir: Path, current_path: Path, rel_path: str, host_header: str, view_mode: str = "folders"
+def render_shell_chrome(active_nav: str, search_val: str = "", is_watch: bool = False) -> tuple[str, str, str]:
+    def nav_cls(key: str) -> str:
+        return "rail-item active" if active_nav == key else "rail-item"
+
+    header = f"""
+    <header class="topbar">
+        <button class="menu-btn" onclick="toggleRail()" title="Toggle menu" aria-label="Menu">{ICONS_SVG['menu']}</button>
+        <a href="/" class="brand" title="7Stream Home">
+            <span class="b-red">7</span><span class="b-white">STREAM</span><span class="b-amber">4u</span>
+        </a>
+        <form class="search-wrap" action="/" method="get" onsubmit="return onGlobalSearch(event)">
+            <span class="search-ic">{ICONS_SVG['search']}</span>
+            <input type="text" id="globalSearch" name="q" class="search-input"
+                   value="{html.escape(search_val)}"
+                   placeholder="Search movies, videos, folders, MP4, MKV..."
+                   oninput="if(typeof applyCatalogFilter==='function') applyCatalogFilter();">
+            <span class="search-kbd">/</span>
+        </form>
+        <a href="/playlist.m3u" class="header-cta" title="Download full VLC playlist (.m3u)">
+            {ICONS_SVG['playlist']} <span class="cta-txt">VLC Playlist</span>
+        </a>
+    </header>
+    <nav class="rail" id="sideRail">
+        <a href="/?tab=home" class="{nav_cls('home')}" title="Home">{ICONS_SVG['home']}<span class="rail-label">Home</span></a>
+        <a href="/?tab=latest" class="{nav_cls('latest')}" title="Latest">{ICONS_SVG['clock']}<span class="rail-label">Latest</span></a>
+        <a href="/?tab=home" class="{nav_cls('movies')}" title="All Videos">{ICONS_SVG['film']}<span class="rail-label">All Videos</span></a>
+        <a href="/?tab=folders" class="{nav_cls('folders')}" title="Folders">{ICONS_SVG['folder']}<span class="rail-label">Folders</span></a>
+        <a href="/?tab=watchlist" class="{nav_cls('watchlist')}" title="Watchlist">{ICONS_SVG['bookmark']}<span class="rail-label">Watchlist</span></a>
+        <div class="rail-sep"></div>
+        <a href="/playlist.m3u" class="rail-item" title="VLC .m3u Playlist">{ICONS_SVG['playlist']}<span class="rail-label">Open in VLC</span></a>
+    </nav>
+    <div class="rail-backdrop" id="railBackdrop" onclick="toggleRail()"></div>
+    """
+
+    vlc_modal = """
+    <div class="modal-bg" id="vlcModal" onclick="if(event.target===this) closeVlcModal()">
+        <div class="vlc-card">
+            <div class="vlc-head">
+                <div class="vlc-title">🎬 Open in VLC Media Player</div>
+                <button class="vlc-close" onclick="closeVlcModal()">&times;</button>
+            </div>
+            <div class="vlc-name" id="vlcFileName"></div>
+            <div class="vlc-note" id="vlcNote">
+                A tiny <b>.m3u playlist</b> was downloaded! Click it in your browser downloads to open directly in VLC with full multi-audio &amp; embedded subtitles.
+            </div>
+            <div class="vlc-btns">
+                <a class="vlc-action primary" id="vlcM3uDownload" href="#">📥 Download .m3u for VLC</a>
+                <a class="vlc-action" id="vlcProtoLink" href="#">🚀 Try vlc:// Direct Launch</a>
+                <button class="vlc-action" type="button" onclick="copyText(window._lastVlcStreamUrl || '')">🔗 Copy Direct Stream Link (Ctrl+N in VLC)</button>
+            </div>
+        </div>
+    </div>
+    <div class="toast" id="toast">Done!</div>
+    """
+
+    footer = """
+    <footer class="site-foot">
+        <div>
+            <strong style="color:#fff;letter-spacing:-0.02em;">7STREAM</strong>
+            &bull; &copy; 2026 Developed by <strong style="color:var(--accent);">Salman Sarod</strong>
+        </div>
+        <div class="foot-badges">
+            <span class="foot-badge">100% Offline LAN &amp; Hotspot</span>
+            <span class="foot-badge">HTTP 206 Seeking</span>
+            <span class="foot-badge">Zero Ads</span>
+        </div>
+    </footer>
+    """
+    return header, vlc_modal, footer
+
+
+COMMON_JS = """
+    function toggleRail() {
+        const rail = document.getElementById("sideRail");
+        const bd = document.getElementById("railBackdrop");
+        const open = rail.classList.toggle("expanded");
+        bd.classList.toggle("show", open && window.innerWidth <= 860);
+    }
+
+    function onGlobalSearch(e) {
+        if (typeof applyCatalogFilter === "function") {
+            e.preventDefault();
+            applyCatalogFilter();
+            return false;
+        }
+        return true;
+    }
+
+    document.addEventListener("keydown", (e) => {
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+        if (e.key === "/" && tag !== "input" && tag !== "textarea") {
+            const s = document.getElementById("globalSearch");
+            if (s) { e.preventDefault(); s.focus(); s.select(); }
+        }
+        if (e.key === "Escape") {
+            closeVlcModal();
+            if (typeof closeAllPopovers === "function") closeAllPopovers();
+        }
+    });
+
+    function showToast(msg) {
+        const t = document.getElementById("toast");
+        if (!t) return;
+        t.innerText = msg;
+        t.classList.add("show");
+        clearTimeout(window._toastTimer);
+        window._toastTimer = setTimeout(() => t.classList.remove("show"), 2600);
+    }
+
+    function copyText(text) {
+        if (!text) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(() => {
+                showToast("Stream link copied!");
+            }).catch(() => fallbackCopy(text));
+        } else {
+            fallbackCopy(text);
+        }
+    }
+
+    function fallbackCopy(text) {
+        let ok = false;
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            ta.style.left = "-9999px";
+            document.body.appendChild(ta);
+            ta.focus(); ta.select();
+            ok = document.execCommand("copy");
+            document.body.removeChild(ta);
+        } catch (err) { ok = false; }
+        if (ok) showToast("Stream link copied!");
+        else window.prompt("Copy Stream URL:", text);
+    }
+
+    function openVlcHelper(streamUrl, m3uUrl, title) {
+        window._lastVlcStreamUrl = streamUrl;
+        const isAndroid = /Android/i.test(navigator.userAgent);
+        const clean = streamUrl.replace(/^https?:\\/\\//, "");
+        const vlcUri = "vlc://" + streamUrl;
+        if (isAndroid) {
+            const intentUrl = "intent://" + clean + "#Intent;scheme=http;package=org.videolan.vlc;type=video/*;end";
+            window.location.href = intentUrl;
+            showToast("Opening VLC App...");
+            setTimeout(() => { window.location.href = vlcUri; }, 1200);
+            return;
+        }
+        // Desktop / Laptop: trigger immediate .m3u download + show sleek helper dialog
+        const m3uLink = document.getElementById("vlcM3uDownload");
+        const protoLink = document.getElementById("vlcProtoLink");
+        const nameEl = document.getElementById("vlcFileName");
+        if (nameEl) nameEl.innerText = title || "Video";
+        if (m3uLink) m3uLink.href = m3uUrl;
+        if (protoLink) protoLink.href = vlcUri;
+        const a = document.createElement("a");
+        a.href = m3uUrl;
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        document.getElementById("vlcModal").classList.add("open");
+        showToast("Downloading .m3u for VLC...");
+    }
+
+    function closeVlcModal() {
+        const m = document.getElementById("vlcModal");
+        if (m) m.classList.remove("open");
+    }
+
+    function getWatchlist() {
+        try { return JSON.parse(localStorage.getItem("7s_watchlist") || "[]"); }
+        catch (e) { return []; }
+    }
+
+    function toggleWatchlist(relPath, btn) {
+        let wl = getWatchlist();
+        const idx = wl.indexOf(relPath);
+        let saved = false;
+        if (idx >= 0) {
+            wl.splice(idx, 1);
+            showToast("Removed from Watchlist");
+        } else {
+            wl.push(relPath);
+            saved = true;
+            showToast("Saved to Watchlist");
+        }
+        try { localStorage.setItem("7s_watchlist", JSON.stringify(wl)); } catch (e) {}
+        if (btn) {
+            btn.classList.toggle("saved", saved);
+            if (btn.hasAttribute("data-label")) {
+                btn.innerHTML = saved ? "🔖 Saved" : "🔖 Watchlist";
+            }
+        }
+        if (typeof applyCatalogFilter === "function" && window._activeTab === "watchlist") {
+            applyCatalogFilter();
+        }
+    }
+
+    // Gentle lazy client-side video frame thumbnails (100% offline, zero ffmpeg!)
+    function initLazyThumbnails() {
+        const targets = document.querySelectorAll("img.thumb-frame[data-vsrc]");
+        if (!targets.length || !("IntersectionObserver" in window)) return;
+        const queue = [];
+        let busy = false;
+        function processNext() {
+            if (busy || !queue.length) return;
+            busy = true;
+            const img = queue.shift();
+            const vsrc = img.getAttribute("data-vsrc");
+            if (!vsrc || img.classList.contains("ready")) { busy = false; processNext(); return; }
+            const v = document.createElement("video");
+            v.muted = true; v.playsInline = true; v.preload = "metadata"; v.crossOrigin = "anonymous";
+            let done = false;
+            const finish = () => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                try { v.pause(); v.removeAttribute("src"); v.load(); } catch (e) {}
+                busy = false;
+                setTimeout(processNext, 60);
+            };
+            const timer = setTimeout(finish, 4500);
+            v.onloadeddata = () => {
+                try { v.currentTime = Math.min(8, (v.duration || 10) * 0.12); }
+                catch (e) { finish(); }
+            };
+            v.onseeked = () => {
+                try {
+                    const c = document.createElement("canvas");
+                    c.width = 320;
+                    c.height = Math.max(180, Math.round(320 * (v.videoHeight / (v.videoWidth || 16))));
+                    c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+                    img.src = c.toDataURL("image/jpeg", 0.72);
+                    img.classList.add("ready");
+                } catch (e) {}
+                finish();
+            };
+            v.onerror = finish;
+            v.src = vsrc;
+        }
+        const obs = new IntersectionObserver((entries) => {
+            entries.forEach(en => {
+                if (en.isIntersecting) {
+                    obs.unobserve(en.target);
+                    queue.push(en.target);
+                    processNext();
+                }
+            });
+        }, { rootMargin: "120px" });
+        targets.forEach(t => obs.observe(t));
+    }
+"""
+
+
+def render_catalog_page(
+    all_videos: list[dict],
+    host_header: str,
+    active_tab: str = "home",
+    search_q: str = "",
 ) -> str:
-    """
-    Renders a responsive, modern dark-mode media browser.
-    Supports both Folder-by-Folder Navigation and All-Videos Recursive View.
-    Zero external CDNs so it operates 100% offline.
-    """
-    total_library_videos = count_videos_in_dir(base_dir)
+    """Renders the HDPlay4u-inspired dark streaming catalog page (100% offline)."""
+    # Collect unique formats and folders (only folders that actually have videos!)
+    formats = sorted({v["ext"] for v in all_videos if v.get("ext")})
+    folders = sorted({v["folder"] for v in all_videos if v.get("folder")})
 
-    if view_mode == "all":
-        # Recursive view of ALL video files in the library
-        all_videos_list = []
-        try:
-            for root, dirs, files in os.walk(base_dir):
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
-                for fname in sorted(files):
-                    if fname.startswith("."):
-                        continue
-                    ext = Path(fname).suffix.lower()
-                    if ext in VIDEO_EXTENSIONS:
-                        full_fpath = Path(root) / fname
-                        try:
-                            rel = full_fpath.relative_to(base_dir)
-                            url_rel = str(rel).replace(chr(92), "/")
-                            all_videos_list.append((full_fpath, fname, url_rel, ext))
-                        except Exception:
-                            continue
-        except Exception:
-            all_videos_list = []
+    # Prepare JSON catalog data for blazing-fast client-side filter/sort/pagination/watchlist
+    client_items = []
+    for v in all_videos:
+        stream_rel = quote(v["url_rel"])
+        client_items.append({
+            "rel": v["url_rel"],
+            "title": v["title"],
+            "filename": v["filename"],
+            "ext": v["ext"],
+            "quality": v["quality"] or v["ext"],
+            "qColor": v["quality_color"],
+            "ep": v["ep_badge"],
+            "year": v["year"],
+            "langs": v["langs"],
+            "size": v["size"],
+            "sizeShort": v["size_short"],
+            "sizeStr": v["size_str"],
+            "mtime": v["mtime"],
+            "folder": v["folder"],
+            "c1": v["c1"],
+            "c2": v["c2"],
+            "c3": v["c3"],
+            "initials": v["initials"],
+            "watchUrl": f"/watch/{stream_rel}",
+            "streamUrl": f"/video/{stream_rel}",
+            "fullUrl": f"http://{host_header}/video/{stream_rel}",
+            "m3uUrl": f"/vlc/{stream_rel}",
+        })
 
-        videos_html = []
-        for full_p, fname, url_rel, ext in all_videos_list:
-            try:
-                stat = full_p.stat()
-                size_str = format_size(stat.st_size)
-                mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime))
-            except Exception:
-                size_str = "Unknown"
-                mtime_str = ""
+    items_json = json.dumps(client_items, ensure_ascii=False).replace("</", "<\\/")
+    header_html, vlc_modal_html, footer_html = render_shell_chrome(active_tab, search_q)
 
-            stream_url = f"/video/{quote(url_rel)}"
-            full_stream_url = f"http://{host_header}{stream_url}"
-            safe_name = html.escape(fname)
-            parent_rel = str(Path(url_rel).parent).replace(chr(92), "/")
-            folder_tag = f"📁 {parent_rel}" if parent_rel and parent_rel != "." else "📁 Root"
-
-            videos_html.append(f"""
-            <div class="card card-video" data-name="{safe_name.lower()}">
-                <div class="card-icon">🎬</div>
-                <div class="card-info">
-                    <div class="card-title" title="{safe_name}">{safe_name}</div>
-                    <div class="card-meta">
-                        <span class="badge badge-ext">{ext.upper().replace('.', '')}</span>
-                        <span class="badge badge-size">{size_str}</span>
-                        <span class="badge badge-folder" title="Location">{folder_tag}</span>
-                        <span class="meta-date">{mtime_str}</span>
-                    </div>
-                </div>
-                <div class="card-actions">
-                    <button class="btn btn-play" data-url="{stream_url}" data-title="{quote(fname)}" data-rel="{quote(url_rel)}" onclick="handlePlay(this)">
-                        ▶ Play
-                    </button>
-                    <button class="btn btn-vlc" data-url="{full_stream_url}" onclick="handleVlc(this)" title="Play directly in VLC Player">
-                        🎬 VLC
-                    </button>
-                    <a href="{stream_url}" download="{safe_name}" class="btn btn-download" title="Download Video">
-                        ⬇
-                    </a>
-                    <button class="btn btn-copy" data-url="{full_stream_url}" onclick="handleCopy(this)" title="Copy VLC Stream URL">
-                        🔗 Copy
-                    </button>
-                </div>
-            </div>
-            """)
-
-        main_items_html = "\n".join(videos_html) if videos_html else (
-            '<div class="empty-state">No video files found anywhere in this library.<br><br>'
-            '💡 If you have videos in your phone, ensure "All files access" is granted in 7Stream app settings.</div>'
-        )
-        breadcrumbs_html = '<span class="crumb-current">🎥 All Videos (Entire Library)</span>'
-        stats_text = f"{len(all_videos_list)} Video(s) across all folders"
-
-    else:
-        # Standard folder-by-folder view
-        try:
-            entries = sorted(
-                os.scandir(current_path),
-                key=lambda e: (not e.is_dir(), e.name.lower()),
-            )
-        except Exception:
-            entries = []
-
-        subdirs = []
-        video_files = []
-        other_files = []
-
-        for entry in entries:
-            try:
-                if entry.name.startswith("."):
-                    continue
-                if entry.is_dir():
-                    subdirs.append(entry)
-                elif entry.is_file():
-                    ext = Path(entry.name).suffix.lower()
-                    if ext in VIDEO_EXTENSIONS:
-                        video_files.append(entry)
-                    else:
-                        other_files.append(entry)
-            except Exception:
-                continue
-
-        # Breadcrumbs
-        parts = [p for p in rel_path.strip("/").split("/") if p]
-        breadcrumbs_html = '<a href="/?view=folders" class="crumb-link">🏠 Root</a>'
-        built_path = ""
-        for idx, part in enumerate(parts):
-            built_path += "/" + quote(part)
-            safe_part = html.escape(part)
-            if idx == len(parts) - 1:
-                breadcrumbs_html += f' <span class="sep">/</span> <span class="crumb-current">{safe_part}</span>'
-            else:
-                breadcrumbs_html += f' <span class="sep">/</span> <a href="/browse{built_path}?view=folders" class="crumb-link">{safe_part}</a>'
-
-        # Parent directory link
-        parent_link_html = ""
-        if parts:
-            parent_rel = "/".join(parts[:-1])
-            parent_url = f"/browse/{quote(parent_rel)}?view=folders" if parent_rel else "/?view=folders"
-            parent_link_html = f"""
-            <a href="{parent_url}" class="card card-parent">
-                <div class="card-icon">📁⬆️</div>
-                <div class="card-info">
-                    <div class="card-title">.. (Parent Directory)</div>
-                    <div class="card-meta">Go up one level</div>
-                </div>
-            </a>
-            """
-
-        # Subdirectories with recursive video counts
-        folders_html = []
-        for d in subdirs:
-            sub_rel = f"{rel_path.strip('/')}/{d.name}".strip("/") if rel_path else d.name
-            folder_url = f"/browse/{quote(sub_rel)}?view=folders"
-            safe_name = html.escape(d.name)
-            try:
-                vids_in_sub = count_videos_in_dir(Path(d.path))
-                vids_meta = f"📁 Folder • {vids_in_sub} video(s) inside" if vids_in_sub > 0 else "📁 Folder"
-            except Exception:
-                vids_meta = "📁 Folder"
-
-            folders_html.append(f"""
-            <a href="{folder_url}" class="card card-folder" data-name="{safe_name.lower()}">
-                <div class="card-icon">📁</div>
-                <div class="card-info">
-                    <div class="card-title">{safe_name}</div>
-                    <div class="card-meta">{vids_meta}</div>
-                </div>
-                <div class="card-arrow">➔</div>
-            </a>
-            """)
-
-        # Direct video files
-        videos_html = []
-        for f in video_files:
-            try:
-                stat = f.stat()
-                size_str = format_size(stat.st_size)
-                mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime))
-            except Exception:
-                size_str = "Unknown"
-                mtime_str = ""
-
-            f_rel = f"{rel_path.strip('/')}/{f.name}".strip("/") if rel_path else f.name
-            stream_url = f"/video/{quote(f_rel)}"
-            full_stream_url = f"http://{host_header}{stream_url}"
-            safe_name = html.escape(f.name)
-            ext = Path(f.name).suffix.lower()
-
-            videos_html.append(f"""
-            <div class="card card-video" data-name="{safe_name.lower()}">
-                <div class="card-icon">🎬</div>
-                <div class="card-info">
-                    <div class="card-title" title="{safe_name}">{safe_name}</div>
-                    <div class="card-meta">
-                        <span class="badge badge-ext">{ext.upper().replace('.', '')}</span>
-                        <span class="badge badge-size">{size_str}</span>
-                        <span class="meta-date">{mtime_str}</span>
-                    </div>
-                </div>
-                <div class="card-actions">
-                    <button class="btn btn-play" data-url="{stream_url}" data-title="{quote(f.name)}" data-rel="{quote(f_rel)}" onclick="handlePlay(this)">
-                        ▶ Play
-                    </button>
-                    <button class="btn btn-vlc" data-url="{full_stream_url}" onclick="handleVlc(this)" title="Play directly in VLC Player">
-                        🎬 VLC
-                    </button>
-                    <a href="{stream_url}" download="{safe_name}" class="btn btn-download" title="Download Video">
-                        ⬇
-                    </a>
-                    <button class="btn btn-copy" data-url="{full_stream_url}" onclick="handleCopy(this)" title="Copy VLC Stream URL">
-                        🔗 Copy
-                    </button>
-                </div>
-            </div>
-            """)
-
-        # Other media or files
-        other_html = []
-        for f in other_files:
-            try:
-                size_str = format_size(f.stat().st_size)
-            except Exception:
-                size_str = ""
-            f_rel = f"{rel_path.strip('/')}/{f.name}".strip("/") if rel_path else f.name
-            file_url = f"/video/{quote(f_rel)}"
-            safe_name = html.escape(f.name)
-            ext = Path(f.name).suffix.lower()
-            other_html.append(f"""
-            <div class="card card-other" data-name="{safe_name.lower()}">
-                <div class="card-icon">📄</div>
-                <div class="card-info">
-                    <div class="card-title">{safe_name}</div>
-                    <div class="card-meta">{ext.upper().replace('.', '')} • {size_str}</div>
-                </div>
-                <div class="card-actions">
-                    <a href="{file_url}" download="{safe_name}" class="btn btn-download">⬇ Download</a>
-                </div>
-            </div>
-            """)
-
-        folder_block = "\n".join(folders_html)
-        video_block = "\n".join(videos_html)
-        other_block = "\n".join(other_html)
-
-        empty_message = ""
-        if not video_files and subdirs:
-            empty_message = (
-                f'<div class="info-note">📁 This directory has {len(subdirs)} subfolder(s). '
-                f'Click any folder above, or switch to <a href="/?view=all" style="color:var(--primary);font-weight:bold;">All Videos View</a> '
-                f'to see all {total_library_videos} video(s) at once.</div>'
-            )
-        elif not video_files and not subdirs:
-            empty_message = '<div class="empty-state">No video files or folders found here.</div>'
-
-        main_items_html = f"{parent_link_html}\n{folder_block}\n{video_block}\n{other_block}\n{empty_message}"
-        stats_text = f"{len(video_files)} Video(s), {len(subdirs)} Folder(s)"
-
-    playlist_param = f"?path={quote(rel_path)}" if rel_path else ""
-    vlc_playlist_url = f"/playlist.m3u{playlist_param}"
-
-    active_folders_class = "active" if view_mode != "all" else ""
-    active_all_class = "active" if view_mode == "all" else ""
+    fmt_pills = "".join(
+        f'<button class="pill" data-fmt="{html.escape(f)}" onclick="setFmtFilter(this.getAttribute(\'data-fmt\'), this)">{html.escape(f)}</button>'
+        for f in formats
+    )
+    folder_pills = "".join(
+        f'<button class="pill" data-folder="{html.escape(fd)}" onclick="setFolderFilter(this.getAttribute(\'data-folder\'), this)">📁 {html.escape(fd)}</button>'
+        for fd in folders[:12]
+    )
+    folder_div = '<span class="pill-div"></span>' if folder_pills else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>7Stream Media Server - by Salman Sarod</title>
-    <style>
-        :root {{
-            --bg: #0b0f19;
-            --surface: #141c2e;
-            --surface-hover: #1b263b;
-            --border: #233554;
-            --primary: #38bdf8;
-            --primary-hover: #0ea5e9;
-            --text: #f1f5f9;
-            --text-muted: #94a3b8;
-            --accent-green: #10b981;
-            --accent-purple: #a855f7;
-            --danger: #ef4444;
-        }}
-        * {{
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        }}
-        body {{
-            background-color: var(--bg);
-            color: var(--text);
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }}
-        header {{
-            background: linear-gradient(180deg, #162033 0%, var(--surface) 100%);
-            border-bottom: 1px solid var(--border);
-            padding: 14px 20px;
-            position: sticky;
-            top: 0;
-            z-index: 50;
-            box-shadow: 0 4px 20px rgba(0,0,0,0.4);
-        }}
-        .header-wrap {{
-            max-width: 1100px;
-            margin: 0 auto;
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 16px;
-            flex-wrap: wrap;
-        }}
-        .logo-group {{
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }}
-        .logo-icon {{
-            font-size: 26px;
-            background: rgba(56, 189, 248, 0.15);
-            padding: 6px;
-            border-radius: 10px;
-            border: 1px solid rgba(56, 189, 248, 0.3);
-        }}
-        .logo-title {{
-            font-size: 1.2rem;
-            font-weight: 700;
-            color: #ffffff;
-        }}
-        .logo-author {{
-            font-size: 0.76rem;
-            color: var(--primary);
-            font-weight: 500;
-        }}
-        .view-switcher {{
-            display: flex;
-            gap: 6px;
-            background: rgba(0,0,0,0.3);
-            padding: 4px;
-            border-radius: 8px;
-            border: 1px solid var(--border);
-        }}
-        .tab-btn {{
-            padding: 6px 12px;
-            border-radius: 6px;
-            font-size: 0.85rem;
-            font-weight: 600;
-            text-decoration: none;
-            color: var(--text-muted);
-            transition: all 0.2s;
-        }}
-        .tab-btn.active {{
-            background: var(--primary);
-            color: #0c4a6e;
-        }}
-        .tab-btn:hover:not(.active) {{
-            color: #ffffff;
-            background: rgba(255,255,255,0.08);
-        }}
-        .header-actions {{
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }}
-        .btn-header {{
-            background: var(--accent-green);
-            color: #064e3b;
-            font-weight: 600;
-            padding: 8px 14px;
-            border-radius: 8px;
-            text-decoration: none;
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            font-size: 0.85rem;
-        }}
-        main {{
-            max-width: 1100px;
-            width: 100%;
-            margin: 0 auto;
-            padding: 20px;
-            flex: 1;
-        }}
-        .breadcrumbs-bar {{
-            background: var(--surface);
-            border: 1px solid var(--border);
-            padding: 10px 16px;
-            border-radius: 10px;
-            margin-bottom: 16px;
-            font-size: 0.9rem;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            overflow-x: auto;
-            white-space: nowrap;
-        }}
-        .crumb-link {{
-            color: var(--primary);
-            text-decoration: none;
-            font-weight: 500;
-        }}
-        .crumb-current {{
-            color: var(--text);
-            font-weight: 600;
-        }}
-        .sep {{
-            color: var(--text-muted);
-        }}
-        .toolbar {{
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-bottom: 16px;
-            gap: 12px;
-            flex-wrap: wrap;
-        }}
-        .search-box {{
-            flex: 1;
-            min-width: 240px;
-            position: relative;
-        }}
-        .search-input {{
-            width: 100%;
-            background: var(--surface);
-            border: 1px solid var(--border);
-            color: var(--text);
-            padding: 10px 14px 10px 36px;
-            border-radius: 8px;
-            font-size: 0.9rem;
-            outline: none;
-        }}
-        .search-input:focus {{
-            border-color: var(--primary);
-        }}
-        .search-icon {{
-            position: absolute;
-            left: 12px;
-            top: 50%;
-            transform: translateY(-50%);
-            color: var(--text-muted);
-            pointer-events: none;
-        }}
-        .stats-badge {{
-            font-size: 0.85rem;
-            color: var(--text-muted);
-            background: var(--surface);
-            padding: 8px 12px;
-            border-radius: 8px;
-            border: 1px solid var(--border);
-        }}
-        .grid {{
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-        }}
-        .card {{
-            background: var(--surface);
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            padding: 14px 18px;
-            display: flex;
-            align-items: center;
-            gap: 16px;
-            text-decoration: none;
-            color: inherit;
-            transition: all 0.2s ease;
-        }}
-        .card:hover {{
-            background: var(--surface-hover);
-            border-color: rgba(56, 189, 248, 0.4);
-            transform: translateY(-1px);
-        }}
-        .card-icon {{
-            font-size: 24px;
-            flex-shrink: 0;
-        }}
-        .card-info {{
-            flex: 1;
-            min-width: 0;
-        }}
-        .card-title {{
-            font-size: 0.95rem;
-            font-weight: 600;
-            color: #ffffff;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            margin-bottom: 4px;
-        }}
-        .card-meta {{
-            font-size: 0.8rem;
-            color: var(--text-muted);
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            flex-wrap: wrap;
-        }}
-        .badge {{
-            padding: 2px 7px;
-            border-radius: 6px;
-            font-size: 0.72rem;
-            font-weight: 600;
-            text-transform: uppercase;
-        }}
-        .badge-ext {{
-            background: rgba(56, 189, 248, 0.15);
-            color: var(--primary);
-            border: 1px solid rgba(56, 189, 248, 0.3);
-        }}
-        .badge-size {{
-            background: rgba(255, 255, 255, 0.08);
-            color: #e2e8f0;
-        }}
-        .badge-folder {{
-            background: rgba(168, 85, 247, 0.15);
-            color: #d8b4fe;
-            border: 1px solid rgba(168, 85, 247, 0.3);
-            text-transform: none;
-        }}
-        .card-arrow {{
-            color: var(--text-muted);
-            font-size: 1.1rem;
-        }}
-        .card-actions {{
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            flex-shrink: 0;
-            flex-wrap: wrap;
-        }}
-        .btn {{
-            padding: 7px 12px;
-            border-radius: 8px;
-            font-size: 0.84rem;
-            font-weight: 600;
-            cursor: pointer;
-            border: none;
-            text-decoration: none;
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-        }}
-        .btn-play {{
-            background: var(--primary);
-            color: #0c4a6e;
-        }}
-        .btn-vlc {{
-            background: rgba(249, 115, 22, 0.18);
-            color: #fdba74;
-            border: 1px solid rgba(249, 115, 22, 0.35);
-        }}
-        .btn-vlc:hover {{
-            background: rgba(249, 115, 22, 0.3);
-            color: #ffedd5;
-        }}
-        .btn-download {{
-            background: var(--surface-hover);
-            color: var(--text);
-            border: 1px solid var(--border);
-        }}
-        .btn-copy {{
-            background: rgba(168, 85, 247, 0.15);
-            color: #d8b4fe;
-            border: 1px solid rgba(168, 85, 247, 0.3);
-        }}
-        .info-note {{
-            background: rgba(56, 189, 248, 0.08);
-            border: 1px solid rgba(56, 189, 248, 0.25);
-            padding: 16px;
-            border-radius: 12px;
-            color: #cbd5e1;
-            font-size: 0.9rem;
-            line-height: 1.5;
-        }}
-        .empty-state {{
-            text-align: center;
-            padding: 40px 20px;
-            color: var(--text-muted);
-            background: var(--surface);
-            border: 1px dashed var(--border);
-            border-radius: 12px;
-            font-size: 0.95rem;
-            line-height: 1.6;
-        }}
-        footer {{
-            border-top: 1px solid var(--border);
-            padding: 14px 20px;
-            text-align: center;
-            font-size: 0.82rem;
-            color: var(--text-muted);
-            background: var(--surface);
-        }}
-        /* Video Player Modal */
-        .modal {{
-            display: none;
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: rgba(0, 0, 0, 0.88);
-            z-index: 100;
-            align-items: center;
-            justify-content: center;
-            padding: 20px;
-        }}
-        .modal-content {{
-            background: var(--surface);
-            border: 1px solid var(--border);
-            border-radius: 16px;
-            max-width: 900px;
-            width: 100%;
-            overflow: hidden;
-            box-shadow: 0 10px 40px rgba(0, 0, 0, 0.7);
-        }}
-        .modal-header {{
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 14px 18px;
-            border-bottom: 1px solid var(--border);
-        }}
-        .modal-title {{
-            font-size: 1rem;
-            font-weight: 600;
-            color: #ffffff;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }}
-        .modal-close {{
-            background: none;
-            border: none;
-            color: var(--text-muted);
-            font-size: 24px;
-            cursor: pointer;
-            padding: 4px 8px;
-        }}
-        .video-wrapper {{
-            background: #000000;
-            position: relative;
-            padding-top: 56.25%;
-        }}
-        .video-wrapper video {{
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-        }}
-        .modal-track-bar {{
-            background: #0f172a;
-            border-bottom: 1px solid var(--border);
-            padding: 10px 18px;
-            display: flex;
-            align-items: center;
-            gap: 16px;
-            flex-wrap: wrap;
-        }}
-        .track-control-group {{
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-        }}
-        .track-label {{
-            font-size: 0.82rem;
-            font-weight: 600;
-            color: #94a3b8;
-        }}
-        .track-select {{
-            background: #1e293b;
-            color: #f1f5f9;
-            border: 1px solid var(--border);
-            padding: 5px 10px;
-            border-radius: 6px;
-            font-size: 0.82rem;
-            outline: none;
-            max-width: 220px;
-        }}
-        .track-select:focus {{
-            border-color: var(--primary);
-        }}
-        .btn-sub-load {{
-            background: rgba(56, 189, 248, 0.15);
-            color: #38bdf8;
-            border: 1px solid rgba(56, 189, 248, 0.3);
-            padding: 5px 10px;
-            border-radius: 6px;
-            font-size: 0.8rem;
-            font-weight: 600;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            gap: 4px;
-        }}
-        .btn-sub-load:hover {{
-            background: rgba(56, 189, 248, 0.25);
-        }}
-        .modal-footer {{
-            padding: 12px 18px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            font-size: 0.84rem;
-            color: var(--text-muted);
-            background: #111827;
-            gap: 12px;
-            flex-wrap: wrap;
-        }}
-        .modal-hint {{
-            font-size: 0.78rem;
-            color: #94a3b8;
-        }}
-        .modal-actions-bar {{
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            flex-wrap: wrap;
-        }}
-        .toast {{
-            position: fixed;
-            bottom: 24px;
-            right: 24px;
-            background: var(--accent-green);
-            color: #064e3b;
-            font-weight: 600;
-            padding: 10px 18px;
-            border-radius: 8px;
-            opacity: 0;
-            transform: translateY(100px);
-            transition: all 0.3s ease;
-            z-index: 200;
-        }}
-        .toast.show {{
-            transform: translateY(0);
-            opacity: 1;
-        }}
-    </style>
+    <title>7Stream4u — Watch Your Videos in HD | By Salman Sarod</title>
+    <style>{COMMON_CSS}</style>
 </head>
 <body>
-    <header>
-        <div class="header-wrap">
-            <div class="logo-group">
-                <div class="logo-icon">🎬</div>
-                <div>
-                    <div class="logo-title">7Stream Server</div>
-                    <div class="logo-author">By Salman Sarod</div>
-                </div>
-            </div>
-
-            <div class="view-switcher">
-                <a href="/?view=folders" class="tab-btn {active_folders_class}">📁 Folders</a>
-                <a href="/?view=all" class="tab-btn {active_all_class}">🎥 All Videos ({total_library_videos})</a>
-            </div>
-
-            <div class="header-actions">
-                <a href="{vlc_playlist_url}" class="btn-header" title="Download recursive .m3u playlist for VLC">
-                    📋 Open in VLC (.m3u)
-                </a>
-            </div>
-        </div>
-    </header>
-
-    <main>
-        <div class="breadcrumbs-bar">
-            {breadcrumbs_html}
+    {header_html}
+    <main class="shell">
+        <div class="pill-bar" id="pillBar">
+            <button class="pill {'active' if active_tab in ('home','movies') else ''}" data-sort="home" onclick="setSortMode('latest', this)">Latest</button>
+            <button class="pill" data-sort="largest" onclick="setSortMode('largest', this)">Largest</button>
+            <button class="pill" data-sort="az" onclick="setSortMode('az', this)">A–Z</button>
+            <button class="pill {'active' if active_tab == 'watchlist' else ''}" data-sort="watchlist" onclick="setSortMode('watchlist', this)">🔖 Watchlist</button>
+            <span class="pill-div"></span>
+            <button class="pill active" id="pillAllFmt" data-fmt="" onclick="setFmtFilter('', this)">All Formats</button>
+            {fmt_pills}
+            {folder_div}
+            {folder_pills}
         </div>
 
-        <div class="toolbar">
-            <div class="search-box">
-                <span class="search-icon">🔍</span>
-                <input type="text" id="filterInput" class="search-input" placeholder="Search videos or folders..." oninput="filterList()">
+        <section id="recentSection" style="display:none;">
+            <div class="sec-head">
+                <h2 class="sec-title sm">Recently Added</h2>
+                <span class="sec-count">Quick Play</span>
             </div>
-            <div class="stats-badge" id="statsBadge">
-                {stats_text}
-            </div>
-        </div>
+            <div class="recent-strip" id="recentStrip"></div>
+        </section>
 
-        <div class="grid" id="itemsList">
-            {main_items_html}
-        </div>
+        <section>
+            <div class="sec-head">
+                <h1 class="sec-title" id="mainHeading">Now playing</h1>
+                <span class="sec-count" id="countLabel">0 videos</span>
+            </div>
+            <div class="poster-grid" id="posterGrid"></div>
+            <div class="empty-box" id="emptyBox" style="display:none;">
+                <h3>No videos found</h3>
+                <p id="emptyMsg">Try clearing your search filter, or open the 7Stream phone app and grant video storage permission.</p>
+            </div>
+            <div class="pager" id="pager"></div>
+        </section>
+
+        {footer_html}
     </main>
 
-    <footer>
-        7Stream Server &bull; Developed by Salman Sarod &bull; Ultra-Fast Local LAN &amp; Hotspot Streaming
-    </footer>
-
-    <!-- Video Player Modal -->
-    <div id="videoModal" class="modal" onclick="onModalClick(event)">
-        <div class="modal-content">
-            <div class="modal-header">
-                <div class="modal-title" id="playerTitle">Now Playing</div>
-                <button class="modal-close" onclick="closePlayer()">&times;</button>
-            </div>
-            <div class="video-wrapper">
-                <video id="htmlPlayer" controls autoplay playsinline preload="metadata">
-                    Your browser does not support HTML5 video playback.
-                </video>
-            </div>
-            <div class="modal-track-bar">
-                <div class="track-control-group" id="audioTrackGroup">
-                    <span class="track-label">🗣️ Audio:</span>
-                    <select id="audioTrackSelect" class="track-select" onchange="onAudioTrackChange()">
-                        <option value="default">Default Audio</option>
-                    </select>
-                </div>
-                <div class="track-control-group">
-                    <span class="track-label">💬 Subtitles:</span>
-                    <select id="subTrackSelect" class="track-select" onchange="onSubTrackChange()">
-                        <option value="off">Subtitles: Off</option>
-                    </select>
-                    <label for="subFileInput" class="btn btn-sub-load" title="Load custom subtitle file from your device">
-                        📂 + Load Subtitle (.srt / .vtt)
-                    </label>
-                    <input type="file" id="subFileInput" accept=".srt,.vtt,.sub" style="display:none" onchange="loadCustomSubtitle(event)">
-                </div>
-            </div>
-            <div class="modal-footer">
-                <div class="modal-hint">
-                    💡 Multi-language MKV? Tap <b>Open in VLC</b> for all audio tracks & embedded subtitles.
-                </div>
-                <div class="modal-actions-bar">
-                    <button class="btn btn-vlc" onclick="openCurrentInVLC()" title="Open directly in VLC Media Player">
-                        🎬 Open in VLC
-                    </button>
-                    <button class="btn btn-copy" id="copyModalBtn" onclick="copyCurrentVideoUrl()">
-                        🔗 Copy Stream Link
-                    </button>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <div id="toast" class="toast">Link copied to clipboard!</div>
+    {vlc_modal_html}
 
     <script>
-        let currentVideoUrl = "";
-        let currentVideoRel = "";
+        const ALL_VIDEOS = {items_json};
+        const PAGE_SIZE = 24;
+        window._activeTab = {json.dumps(active_tab)};
+        let currentSort = window._activeTab === "watchlist" ? "watchlist" : "latest";
+        let currentFmt = "";
+        let currentFolder = "";
+        let currentPage = 1;
 
-        function handlePlay(btn) {{
-            const url = btn.getAttribute("data-url");
-            const title = decodeURIComponent(btn.getAttribute("data-title") || "");
-            const rel = decodeURIComponent(btn.getAttribute("data-rel") || "");
-            openPlayer(url, title, rel);
+        function escHtml(s) {{
+            return String(s || "").replace(/[&<>"']/g, c => (
+                {{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]
+            ));
         }}
 
-        function handleVlc(btn) {{
-            const url = btn.getAttribute("data-url");
-            openDirectlyInVLC(url);
+        function setSortMode(mode, el) {{
+            currentSort = mode;
+            window._activeTab = mode === "watchlist" ? "watchlist" : "home";
+            currentPage = 1;
+            document.querySelectorAll(".pill[data-sort]").forEach(p => p.classList.remove("active"));
+            if (el) el.classList.add("active");
+            const h = document.getElementById("mainHeading");
+            h.innerText = mode === "watchlist" ? "Your Watchlist"
+                        : mode === "largest" ? "Largest Videos"
+                        : mode === "az" ? "A–Z Library"
+                        : "Now playing";
+            applyCatalogFilter();
         }}
 
-        function handleCopy(btn) {{
-            const url = btn.getAttribute("data-url");
-            copyText(url);
+        function setFmtFilter(fmt, el) {{
+            currentFmt = fmt;
+            currentPage = 1;
+            document.querySelectorAll(".pill[data-fmt]").forEach(p => p.classList.remove("active"));
+            if (el) el.classList.add("active");
+            applyCatalogFilter();
         }}
 
-        function openPlayer(url, title, relPath) {{
-            currentVideoUrl = window.location.origin + url;
-            currentVideoRel = relPath || "";
-            document.getElementById("playerTitle").innerText = title;
-            const video = document.getElementById("htmlPlayer");
-
-            clearVideoTracks();
-            video.src = url;
-            video.load();
-
-            document.getElementById("videoModal").style.display = "flex";
-            video.play().catch(e => console.log("Autoplay prevented:", e));
-
-            video.onloadedmetadata = () => {{
-                updateAudioTracks();
-            }};
-
-            fetchSubtitlesForVideo(currentVideoRel);
-        }}
-
-        function clearVideoTracks() {{
-            const video = document.getElementById("htmlPlayer");
-            while (video.querySelector("track")) {{
-                video.removeChild(video.querySelector("track"));
-            }}
-            const subSel = document.getElementById("subTrackSelect");
-            subSel.innerHTML = '<option value="off">Subtitles: Off</option>';
-            const audioSel = document.getElementById("audioTrackSelect");
-            audioSel.innerHTML = '<option value="default">Default Audio</option>';
-        }}
-
-        function updateAudioTracks() {{
-            const video = document.getElementById("htmlPlayer");
-            const sel = document.getElementById("audioTrackSelect");
-            sel.innerHTML = '';
-            if (video.audioTracks && video.audioTracks.length > 0) {{
-                for (let i = 0; i < video.audioTracks.length; i++) {{
-                    const t = video.audioTracks[i];
-                    const opt = document.createElement("option");
-                    opt.value = i;
-                    const langLabel = t.label || t.language || ("Track " + (i + 1));
-                    opt.text = langLabel + (t.enabled ? ' (Active)' : '');
-                    if (t.enabled) opt.selected = true;
-                    sel.appendChild(opt);
-                }}
+        function setFolderFilter(folder, el) {{
+            if (currentFolder === folder) {{
+                currentFolder = "";
+                if (el) el.classList.remove("active");
             }} else {{
-                const opt = document.createElement("option");
-                opt.value = "default";
-                opt.text = "Default Audio (Use VLC for Dual-Audio)";
-                sel.appendChild(opt);
+                currentFolder = folder;
+                document.querySelectorAll(".pill[data-folder]").forEach(p => p.classList.remove("active"));
+                if (el) el.classList.add("active");
             }}
+            currentPage = 1;
+            applyCatalogFilter();
         }}
 
-        function onAudioTrackChange() {{
-            const video = document.getElementById("htmlPlayer");
-            const sel = document.getElementById("audioTrackSelect");
-            const idx = parseInt(sel.value);
-            if (video.audioTracks && !isNaN(idx)) {{
-                for (let i = 0; i < video.audioTracks.length; i++) {{
-                    video.audioTracks[i].enabled = (i === idx);
-                }}
-                showToast("Switched to audio track " + (idx + 1));
-            }}
+        function renderPosterArt(v) {{
+            const bg = "linear-gradient(155deg," + v.c1 + " 0%," + v.c2 + " 62%,#0b0d14 100%)";
+            return `
+                <div class="art-bg" style="background:${{bg}}">
+                    <div class="art-monogram" style="color:${{v.c3}}">${{escHtml(v.initials)}}</div>
+                    <div class="art-name">${{escHtml(v.title)}}</div>
+                </div>
+                <img class="thumb-frame" alt="" data-vsrc="${{v.streamUrl}}#t=6">
+                <div class="scrim-bot"></div>
+            `;
         }}
 
-        function fetchSubtitlesForVideo(relPath) {{
-            if (!relPath) return;
-            const subSel = document.getElementById("subTrackSelect");
-            fetch("/api/subtitles?video=" + encodeURIComponent(relPath))
-                .then(res => res.json())
-                .then(items => {{
-                    if (Array.isArray(items) && items.length > 0) {{
-                        items.forEach(item => {{
-                            const opt = document.createElement("option");
-                            opt.value = item.url;
-                            opt.text = "💬 " + item.label;
-                            subSel.appendChild(opt);
-                        }});
-                        subSel.selectedIndex = 1;
-                        onSubTrackChange();
-                    }}
-                }})
-                .catch(e => console.log("Subtitle discovery note:", e));
-        }}
-
-        function onSubTrackChange() {{
-            const video = document.getElementById("htmlPlayer");
-            const sel = document.getElementById("subTrackSelect");
-            const val = sel.value;
-
-            while (video.querySelector("track")) {{
-                video.removeChild(video.querySelector("track"));
-            }}
-
-            if (val === "off") {{
-                for (let i = 0; i < video.textTracks.length; i++) {{
-                    video.textTracks[i].mode = "disabled";
-                }}
-                showToast("Subtitles turned off");
+        function renderRecent() {{
+            const sec = document.getElementById("recentSection");
+            const strip = document.getElementById("recentStrip");
+            const q = (document.getElementById("globalSearch").value || "").trim();
+            if (!ALL_VIDEOS.length || q || currentFmt || currentFolder || currentSort === "watchlist") {{
+                sec.style.display = "none";
                 return;
             }}
+            const recents = ALL_VIDEOS.slice().sort((a, b) => b.mtime - a.mtime).slice(0, 4);
+            sec.style.display = "block";
+            strip.innerHTML = recents.map(v => `
+                <a class="wide-card" href="${{v.watchUrl}}">
+                    <div class="wide-thumb">
+                        ${{renderPosterArt(v)}}
+                        <span class="ov-tl" style="background:${{v.qColor}}">${{escHtml(v.quality)}}</span>
+                        <span class="ov-br">${{escHtml(v.sizeShort)}}</span>
+                        <div class="hover-play"><div class="hover-play-btn">{ICONS_SVG['play']}</div></div>
+                    </div>
+                    <div class="wide-title" title="${{escHtml(v.filename)}}">${{escHtml(v.title)}}</div>
+                </a>
+            `).join("");
+        }}
 
-            const track = document.createElement("track");
-            track.kind = "subtitles";
-            track.label = sel.options[sel.selectedIndex].text;
-            track.srclang = "en";
-            track.src = val;
-            track.default = true;
-
-            track.onload = function() {{
-                this.track.mode = "showing";
-            }};
-
-            video.appendChild(track);
-            try {{
-                if (video.textTracks.length > 0) {{
-                    video.textTracks[video.textTracks.length - 1].mode = "showing";
+        function applyCatalogFilter() {{
+            const q = (document.getElementById("globalSearch").value || "").toLowerCase().trim();
+            const wl = getWatchlist();
+            let list = ALL_VIDEOS.filter(v => {{
+                if (currentSort === "watchlist" && !wl.includes(v.rel)) return false;
+                if (currentFmt && v.ext !== currentFmt) return false;
+                if (currentFolder && v.folder !== currentFolder) return false;
+                if (q) {{
+                    const hay = (v.title + " " + v.filename + " " + v.ext + " " + v.folder + " " + v.year).toLowerCase();
+                    if (!hay.includes(q)) return false;
                 }}
-            }} catch (e) {{}}
-            showToast("Subtitles loaded: " + sel.options[sel.selectedIndex].text);
-        }}
-
-        function loadCustomSubtitle(event) {{
-            const file = event.target.files && event.target.files[0];
-            if (!file) return;
-
-            const reader = new FileReader();
-            reader.onload = function(e) {{
-                let content = e.target.result;
-                if (file.name.toLowerCase().endsWith(".srt") || !content.startsWith("WEBVTT")) {{
-                    const nl = String.fromCharCode(10);
-                    const vttHeader = ["WEBVTT", "", ""].join(nl);
-                    content = vttHeader + content.replace(new RegExp("(\\d{{2}}:\\d{{2}}:\\d{{2}}),(\\d{{3}})", "g"), "$1.$2");
-                }}
-                const blob = new Blob([content], {{ type: "text/vtt" }});
-                const blobUrl = URL.createObjectURL(blob);
-
-                const subSel = document.getElementById("subTrackSelect");
-                const opt = document.createElement("option");
-                opt.value = blobUrl;
-                opt.text = "📂 " + file.name;
-                subSel.appendChild(opt);
-                subSel.value = blobUrl;
-                onSubTrackChange();
-                showToast("Loaded: " + file.name);
-            }};
-            reader.readAsText(file);
-        }}
-
-        function closePlayer() {{
-            const modal = document.getElementById("videoModal");
-            const video = document.getElementById("htmlPlayer");
-            video.pause();
-            video.removeAttribute("src");
-            clearVideoTracks();
-            video.load();
-            modal.style.display = "none";
-        }}
-
-        function onModalClick(e) {{
-            if (e.target.id === "videoModal") {{
-                closePlayer();
-            }}
-        }}
-
-        document.addEventListener("keydown", (e) => {{
-            if (e.key === "Escape") {{
-                closePlayer();
-            }}
-        }});
-
-        function openDirectlyInVLC(url) {{
-            const cleanUrl = url.replace("http://", "").replace("https://", "");
-            const androidIntent = "intent://" + cleanUrl + "#Intent;scheme=http;package=org.videolan.vlc;type=video/*;end";
-            const vlcUri = "vlc://" + url;
-
-            const isAndroid = /Android/i.test(navigator.userAgent);
-            if (isAndroid) {{
-                window.location.href = androidIntent;
-                setTimeout(() => {{
-                    window.location.href = vlcUri;
-                }}, 1200);
-            }} else {{
-                window.location.href = vlcUri;
-            }}
-            showToast("Opening VLC Player...");
-        }}
-
-        function openCurrentInVLC() {{
-            if (currentVideoUrl) {{
-                openDirectlyInVLC(currentVideoUrl);
-            }}
-        }}
-
-        function copyText(text) {{
-            if (navigator.clipboard && navigator.clipboard.writeText) {{
-                navigator.clipboard.writeText(text).then(() => {{
-                    showToast("Stream URL copied to clipboard!");
-                }}).catch(() => {{
-                    fallbackCopy(text);
-                }});
-            }} else {{
-                fallbackCopy(text);
-            }}
-        }}
-
-        function fallbackCopy(text) {{
-            let successful = false;
-            try {{
-                const el = document.createElement('textarea');
-                el.value = text;
-                el.setAttribute('readonly', '');
-                el.style.position = 'fixed';
-                el.style.opacity = '0';
-                el.style.left = '-9999px';
-                document.body.appendChild(el);
-                el.focus();
-                el.select();
-                successful = document.execCommand('copy');
-                document.body.removeChild(el);
-            }} catch (err) {{
-                successful = false;
-            }}
-            if (successful) {{
-                showToast("Stream URL copied to clipboard!");
-            }} else {{
-                window.prompt("Copy Video Stream Link:", text);
-            }}
-        }}
-
-        function copyCurrentVideoUrl() {{
-            if (currentVideoUrl) {{
-                copyText(currentVideoUrl);
-            }}
-        }}
-
-        function showToast(msg) {{
-            const toast = document.getElementById("toast");
-            toast.innerText = msg;
-            toast.classList.add("show");
-            setTimeout(() => {{
-                toast.classList.remove("show");
-            }}, 2600);
-        }}
-
-        function filterList() {{
-            const query = document.getElementById("filterInput").value.toLowerCase().trim();
-            const cards = document.querySelectorAll(".card[data-name]");
-            cards.forEach(card => {{
-                const name = card.getAttribute("data-name") || "";
-                if (name.includes(query)) {{
-                    card.style.display = "flex";
-                }} else {{
-                    card.style.display = "none";
-                }}
+                return true;
             }});
+
+            if (currentSort === "largest") list.sort((a, b) => b.size - a.size);
+            else if (currentSort === "az") list.sort((a, b) => a.title.localeCompare(b.title));
+            else list.sort((a, b) => b.mtime - a.mtime);
+
+            renderRecent();
+
+            const total = list.length;
+            const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+            if (currentPage > totalPages) currentPage = totalPages;
+            const start = (currentPage - 1) * PAGE_SIZE;
+            const slice = list.slice(start, start + PAGE_SIZE);
+
+            const countEl = document.getElementById("countLabel");
+            countEl.innerText = total ? (start + 1) + "–" + Math.min(start + PAGE_SIZE, total) + " of " + total : "0 videos";
+
+            const grid = document.getElementById("posterGrid");
+            const empty = document.getElementById("emptyBox");
+            if (!total) {{
+                grid.innerHTML = "";
+                empty.style.display = "block";
+                document.getElementById("emptyMsg").innerText = currentSort === "watchlist"
+                    ? "Your Watchlist is empty. Click the bookmark button on any video to save it here."
+                    : "No matching videos found. Try clearing your search filter or check storage permissions in the phone app.";
+                document.getElementById("pager").innerHTML = "";
+                return;
+            }}
+            empty.style.display = "none";
+
+            grid.innerHTML = slice.map((v, idx) => {{
+                const saved = wl.includes(v.rel);
+                const chips = [v.ext].concat(v.langs || []).slice(0, 4).map(c => `<span class="chip-dark">${{escHtml(c)}}</span>`).join("");
+                const epHtml = v.ep ? `<span class="ov-ep">${{escHtml(v.ep)}}</span>` : `<span class="ov-ep">${{escHtml(v.folder)}}</span>`;
+                return `
+                    <article class="p-card">
+                        <a class="p-poster" href="${{v.watchUrl}}" title="${{escHtml(v.filename)}}">
+                            ${{renderPosterArt(v)}}
+                            <span class="ov-tl">${{escHtml(v.quality)}}</span>
+                            <span class="ov-tr" style="background:${{v.qColor}}">${{escHtml(v.sizeShort)}}</span>
+                            <div class="ov-bl">
+                                ${{epHtml}}
+                                <div class="ov-chips">${{chips}}</div>
+                            </div>
+                            <div class="hover-play"><div class="hover-play-btn">{ICONS_SVG['play']}</div></div>
+                        </a>
+                        <div class="p-meta">
+                            <a href="${{v.watchUrl}}" class="p-title" title="${{escHtml(v.filename)}}">${{escHtml(v.title)}}</a>
+                            <div class="p-sub">${{escHtml(v.year)}} &middot; ${{escHtml(v.sizeStr)}}</div>
+                            <div class="p-actions">
+                                <a href="${{v.watchUrl}}" class="mini-btn play">▶ Play</a>
+                                <button type="button" class="mini-btn vlc" data-idx="${{start + idx}}" onclick="handleCardVlc(this)" title="Open in VLC">VLC</button>
+                                <a href="${{v.streamUrl}}" download="${{escHtml(v.filename)}}" class="mini-btn" title="Download">{ICONS_SVG['dl']}</a>
+                                <button type="button" class="mini-btn ${{saved ? 'saved' : ''}}" data-rel="${{escHtml(v.rel)}}" onclick="toggleWatchlist(this.getAttribute('data-rel'), this)" title="Save to Watchlist">🔖</button>
+                            </div>
+                        </div>
+                    </article>
+                `;
+            }}).join("");
+
+            window._currentVisibleList = list;
+            renderPager(totalPages);
+            initLazyThumbnails();
         }}
+
+        function handleCardVlc(btn) {{
+            const idx = parseInt(btn.getAttribute("data-idx"));
+            const v = (window._currentVisibleList || [])[idx];
+            if (!v) return;
+            openVlcHelper(v.fullUrl, v.m3uUrl, v.filename);
+        }}
+
+        function renderPager(totalPages) {{
+            const pager = document.getElementById("pager");
+            if (totalPages <= 1) {{ pager.innerHTML = ""; return; }}
+            let html = `<button class="pg-btn" ${{currentPage <= 1 ? "disabled" : ""}} onclick="goPage(${{currentPage - 1}})">Previous</button>`;
+            for (let p = 1; p <= totalPages; p++) {{
+                if (p === 1 || p === totalPages || Math.abs(p - currentPage) <= 1) {{
+                    html += `<button class="pg-btn ${{p === currentPage ? "active" : ""}}" onclick="goPage(${{p}})">${{p}}</button>`;
+                }} else if (Math.abs(p - currentPage) === 2) {{
+                    html += `<span style="color:var(--muted);padding:0 4px;">…</span>`;
+                }}
+            }}
+            html += `<button class="pg-btn" ${{currentPage >= totalPages ? "disabled" : ""}} onclick="goPage(${{currentPage + 1}})">Next</button>`;
+            pager.innerHTML = html;
+        }}
+
+        function goPage(p) {{
+            currentPage = p;
+            applyCatalogFilter();
+            window.scrollTo({{ top: 0, behavior: "smooth" }});
+        }}
+
+        {COMMON_JS}
+        applyCatalogFilter();
     </script>
 </body>
 </html>
 """
 
 
-class VideoServerManager:
-    """
-    Manages the background aiohttp web server inside a dedicated daemon thread.
-    Natively supports HTTP 206 Partial Content byte ranges via web.FileResponse.
-    Holds Android WakeLock so streaming persists even when phone is minimized.
+def render_watch_page(video: dict, related: list[dict], host_header: str) -> str:
+    """Renders the HDPlay4u-inspired Watch Page & Custom HTML5 Video Player (100% offline)."""
+    stream_rel = quote(video["url_rel"])
+    stream_url = f"/video/{stream_rel}"
+    full_stream_url = f"http://{host_header}{stream_url}"
+    m3u_url = f"/vlc/{stream_rel}"
+    bg_grad = f"linear-gradient(155deg,{video['c1']} 0%,{video['c2']} 62%,#0b0d14 100%)"
+    sub_line = " · ".join(x for x in [video["quality"] or video["ext"], video["ext"], video["size_str"], video["folder"]] if x)
+
+    related_html = []
+    for rv in related[:12]:
+        r_rel = quote(rv["url_rel"])
+        r_bg = f"linear-gradient(155deg,{rv['c1']} 0%,{rv['c2']} 62%,#0b0d14 100%)"
+        chips = "".join(f'<span class="chip-dark">{html.escape(c)}</span>' for c in ([rv["ext"]] + rv["langs"])[:4])
+        related_html.append(f"""
+            <a href="/watch/{r_rel}" class="rel-row" title="{html.escape(rv['filename'])}">
+                <div class="rel-thumb">
+                    <div class="art-bg" style="background:{r_bg}">
+                        <div class="art-monogram" style="font-size:1.35rem;color:{rv['c3']}">{html.escape(rv['initials'])}</div>
+                    </div>
+                    <img class="thumb-frame" alt="" data-vsrc="/video/{r_rel}#t=6">
+                    <span class="ov-tl" style="font-size:0.58rem;padding:2px 5px;background:{rv['quality_color']}">{html.escape(rv['quality'] or rv['ext'])}</span>
+                    <span class="ov-br">{html.escape(rv['size_short'])}</span>
+                </div>
+                <div class="rel-info">
+                    <div class="rel-title">{html.escape(rv['title'])}</div>
+                    <div class="rel-sub">{html.escape(rv['year'])} &middot; {html.escape(rv['folder'])}</div>
+                    <div class="ov-chips" style="margin-top:5px;">{chips}</div>
+                </div>
+            </a>
+        """)
+    related_block = "\n".join(related_html) if related_html else '<div style="color:var(--muted);font-size:0.86rem;padding:12px 0;">No other videos in this library yet.</div>'
+
+    lang_pills = "".join(
+        f'<span class="meta-pill">{html.escape(l)}</span>' for l in (video["langs"] or ["Default"])
+    )
+
+    header_html, vlc_modal_html, footer_html = render_shell_chrome("movies", "")
+
+    watch_css = """
+        .watch-layout {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 360px;
+            gap: 22px;
+            align-items: start;
+        }
+        /* Player Container */
+        .player-band {
+            position: relative; width: 100%; aspect-ratio: 16 / 9;
+            background: #000; border-radius: 14px; overflow: hidden;
+            border: 1px solid var(--border);
+            box-shadow: 0 18px 50px rgba(0, 0, 0, 0.65);
+            user-select: none;
+        }
+        .player-band video {
+            width: 100%; height: 100%; object-fit: contain; background: #000; display: block;
+        }
+        .player-scrim-top {
+            position: absolute; top: 0; left: 0; right: 0; height: 100px;
+            background: linear-gradient(180deg, rgba(0,0,0,0.82) 0%, transparent 100%);
+            pointer-events: none; transition: opacity .25s ease; z-index: 4;
+        }
+        .player-scrim-bot {
+            position: absolute; bottom: 0; left: 0; right: 0; height: 130px;
+            background: linear-gradient(0deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.45) 55%, transparent 100%);
+            pointer-events: none; transition: opacity .25s ease; z-index: 4;
+        }
+        .p-top-bar {
+            position: absolute; top: 14px; left: 14px; right: 14px; z-index: 6;
+            display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+            transition: opacity .25s ease;
+        }
+        .p-top-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+        .p-circ {
+            width: 38px; height: 38px; border-radius: 50%;
+            background: rgba(15, 20, 32, 0.72); border: 1px solid rgba(255,255,255,0.16);
+            color: #fff; display: flex; align-items: center; justify-content: center;
+            backdrop-filter: blur(8px); flex-shrink: 0; transition: all .15s;
+        }
+        .p-circ:hover { background: rgba(245, 158, 11, 0.9); color: #111; border-color: transparent; }
+        .p-top-title {
+            font-size: 1.05rem; font-weight: 800; color: #fff;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            text-shadow: 0 2px 10px rgba(0,0,0,0.7);
+        }
+        .p-top-sub {
+            font-size: 0.76rem; color: var(--accent); font-weight: 600;
+            text-shadow: 0 2px 8px rgba(0,0,0,0.8);
+        }
+        .p-lock {
+            position: absolute; left: 14px; top: 50%; transform: translateY(-50%); z-index: 7;
+            transition: opacity .25s ease;
+        }
+        .p-big-play {
+            position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 5;
+            width: 66px; height: 66px; border-radius: 50%;
+            background: rgba(15, 20, 32, 0.65); border: 2px solid rgba(255,255,255,0.28);
+            color: #fff; display: flex; align-items: center; justify-content: center;
+            backdrop-filter: blur(8px); transition: all .18s ease;
+        }
+        .p-big-play:hover { background: var(--accent); color: #111; border-color: var(--accent); transform: translate(-50%, -50%) scale(1.06); }
+        .p-big-play.hidden { opacity: 0; pointer-events: none; }
+
+        /* Controls Bar */
+        .p-controls {
+            position: absolute; left: 14px; right: 14px; bottom: 12px; z-index: 6;
+            transition: opacity .25s ease;
+        }
+        .player-band.idle .player-scrim-top,
+        .player-band.idle .player-scrim-bot,
+        .player-band.idle .p-top-bar,
+        .player-band.idle .p-controls,
+        .player-band.idle .p-lock { opacity: 0; pointer-events: none; }
+        .player-band.locked .player-scrim-top,
+        .player-band.locked .player-scrim-bot,
+        .player-band.locked .p-top-bar,
+        .player-band.locked .p-controls,
+        .player-band.locked .p-big-play { opacity: 0 !important; pointer-events: none !important; }
+        .player-band.locked .p-lock { opacity: 1 !important; pointer-events: auto !important; }
+        .player-band.locked .p-lock .p-circ { background: var(--accent); color: #111; }
+
+        .p-times {
+            display: flex; justify-content: space-between; font-size: 0.75rem;
+            font-weight: 700; color: rgba(255,255,255,0.9); margin-bottom: 5px;
+            font-variant-numeric: tabular-nums;
+        }
+        .p-rail {
+            position: relative; height: 14px; display: flex; align-items: center; cursor: pointer;
+            margin-bottom: 6px;
+        }
+        .p-track {
+            position: relative; width: 100%; height: 4px;
+            background: rgba(255,255,255,0.22); border-radius: 999px; overflow: visible;
+            transition: height .12s;
+        }
+        .p-rail:hover .p-track { height: 6px; }
+        .p-buffered {
+            position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
+            background: rgba(255,255,255,0.36); border-radius: 999px;
+        }
+        .p-filled {
+            position: absolute; left: 0; top: 0; bottom: 0; width: 0%;
+            background: var(--accent); border-radius: 999px;
+        }
+        .p-thumb {
+            position: absolute; top: 50%; left: 0%; transform: translate(-50%, -50%);
+            width: 13px; height: 13px; border-radius: 50%; background: #fff;
+            box-shadow: 0 0 8px rgba(0,0,0,0.6); pointer-events: none;
+        }
+        .p-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+        }
+        .p-grp { display: flex; align-items: center; gap: 6px; }
+        .ctrl-btn {
+            height: 32px; min-width: 32px; padding: 0 7px; border-radius: 8px;
+            background: transparent; border: none; color: #f1f5f9;
+            display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+            font-size: 0.78rem; font-weight: 700; transition: background .15s, color .15s;
+        }
+        .ctrl-btn:hover { background: rgba(255,255,255,0.14); color: #fff; }
+        .ctrl-btn.amber { color: var(--accent); }
+        .vol-slider {
+            width: 72px; accent-color: var(--accent); cursor: pointer; height: 4px;
+        }
+        .q-pill {
+            background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.18);
+            border-radius: 6px; padding: 4px 8px; font-size: 0.72rem; font-weight: 800; color: #fff;
+        }
+
+        /* Popovers inside Player */
+        .p-pop {
+            display: none; position: absolute; right: 14px; bottom: 64px; z-index: 20;
+            background: rgba(16, 21, 33, 0.96); border: 1px solid var(--border-hi);
+            border-radius: 12px; min-width: 210px; padding: 8px;
+            box-shadow: 0 12px 36px rgba(0,0,0,0.75); backdrop-filter: blur(12px);
+        }
+        .p-pop.open { display: block; }
+        .p-pop-title {
+            font-size: 0.72rem; font-weight: 800; color: var(--muted);
+            text-transform: uppercase; letter-spacing: 0.05em; padding: 4px 10px 6px;
+        }
+        .p-pop-item {
+            width: 100%; text-align: left; padding: 8px 10px; border-radius: 8px;
+            background: transparent; border: none; color: #e2e8f0;
+            font-size: 0.82rem; font-weight: 600; display: flex; justify-content: space-between; align-items: center;
+        }
+        .p-pop-item:hover { background: var(--surface-2); color: #fff; }
+        .p-pop-item.active { background: rgba(245,158,11,0.18); color: var(--accent); font-weight: 800; }
+
+        /* Below-Player Detail Card (.vinfo-card) */
+        .vinfo-card {
+            margin-top: 18px;
+            background: var(--surface); border: 1px solid var(--border);
+            border-radius: 16px; padding: 20px;
+            display: flex; gap: 22px; align-items: flex-start;
+        }
+        .vinfo-poster {
+            position: relative; width: 148px; flex-shrink: 0; aspect-ratio: 2 / 3;
+            border-radius: 12px; overflow: hidden; border: 1px solid var(--border-hi);
+        }
+        .vinfo-body { flex: 1; min-width: 0; }
+        .vinfo-title {
+            font-size: 1.55rem; font-weight: 900; letter-spacing: -0.02em; color: #fff;
+            line-height: 1.2; word-break: break-word;
+        }
+        .vinfo-badges { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 12px; }
+        .q-outline {
+            border: 1px solid var(--accent); color: var(--accent);
+            font-size: 0.72rem; font-weight: 800; padding: 3px 9px; border-radius: 6px;
+            text-transform: uppercase;
+        }
+        .vinfo-fname {
+            font-size: 0.82rem; color: var(--muted); word-break: break-all; margin-bottom: 14px;
+        }
+        .meta-grid {
+            display: flex; flex-wrap: wrap; gap: 18px; margin-bottom: 18px;
+        }
+        .meta-blk { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .meta-key {
+            font-size: 0.7rem; font-weight: 800; color: var(--muted);
+            letter-spacing: 0.06em; text-transform: uppercase;
+        }
+        .meta-pill {
+            background: var(--surface-2); border: 1px solid var(--border);
+            color: #e2e8f0; padding: 4px 10px; border-radius: 999px;
+            font-size: 0.78rem; font-weight: 600;
+        }
+        .vinfo-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+        .act-btn {
+            height: 38px; padding: 0 15px; border-radius: 10px;
+            border: 1px solid var(--border); background: var(--surface-2);
+            color: #f1f5f9; font-size: 0.82rem; font-weight: 700;
+            display: inline-flex; align-items: center; gap: 7px; transition: all .15s;
+        }
+        .act-btn:hover { border-color: var(--border-hi); color: #fff; }
+        .act-btn.vlc { background: #f97316; border-color: #f97316; color: #111; font-weight: 800; }
+        .act-btn.vlc:hover { background: #fb923c; }
+        .act-btn.saved { border-color: var(--accent); color: var(--accent); }
+        .vlc-tip {
+            margin-top: 12px; font-size: 0.76rem; color: var(--muted);
+        }
+
+        /* Right Sidebar: More Like This */
+        .rel-panel-title {
+            font-size: 1.08rem; font-weight: 800; color: #fff; margin-bottom: 12px;
+        }
+        .rel-list { display: flex; flex-direction: column; gap: 12px; }
+        .rel-row {
+            display: flex; gap: 12px; align-items: flex-start;
+            padding: 4px; border-radius: 10px; transition: background .15s;
+        }
+        .rel-row:hover { background: var(--surface); }
+        .rel-thumb {
+            position: relative; width: 162px; flex-shrink: 0; aspect-ratio: 16 / 9;
+            border-radius: 9px; overflow: hidden; border: 1px solid var(--border);
+        }
+        .rel-row:hover .rel-thumb { border-color: var(--accent); }
+        .rel-info { flex: 1; min-width: 0; }
+        .rel-title {
+            font-size: 0.85rem; font-weight: 700; color: #f4f6fb;
+            display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+            overflow: hidden; line-height: 1.28;
+        }
+        .rel-sub { font-size: 0.73rem; color: var(--muted); margin-top: 3px; }
+
+        @media (max-width: 1120px) {
+            .watch-layout { grid-template-columns: 1fr; }
+            .rel-list {
+                display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
+            }
+            .rel-row { flex-direction: column; }
+            .rel-thumb { width: 100%; }
+        }
+        @media (max-width: 640px) {
+            .vinfo-card { flex-direction: column; gap: 14px; padding: 14px; }
+            .vinfo-poster { width: 110px; }
+            .vinfo-title { font-size: 1.22rem; }
+            .vol-slider { display: none; }
+            .q-pill { display: none; }
+            .rel-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        }
     """
 
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{html.escape(video['title'])} — 7Stream4u</title>
+    <style>{COMMON_CSS}{watch_css}</style>
+</head>
+<body>
+    {header_html}
+    <main class="shell">
+        <div class="watch-layout">
+            <div>
+                <div class="player-band" id="playerBand">
+                    <video id="vid" src="{stream_url}" playsinline preload="metadata" crossorigin="anonymous"></video>
+                    <div class="player-scrim-top"></div>
+                    <div class="player-scrim-bot"></div>
+
+                    <div class="p-top-bar">
+                        <div class="p-top-left">
+                            <a href="/" class="p-circ" title="Back to library">{ICONS_SVG['back']}</a>
+                            <div style="min-width:0;">
+                                <div class="p-top-title">{html.escape(video['title'])}</div>
+                                <div class="p-top-sub">{html.escape(sub_line)}</div>
+                            </div>
+                        </div>
+                        <button class="p-circ" type="button" onclick="copyText(FULL_STREAM_URL)" title="Share / Copy Stream Link">{ICONS_SVG['share']}</button>
+                    </div>
+
+                    <div class="p-lock">
+                        <button class="p-circ" type="button" id="btnLock" onclick="toggleLock()" title="Lock Screen (Shift+L)">{ICONS_SVG['lock']}</button>
+                    </div>
+
+                    <button class="p-big-play" type="button" id="bigPlay" onclick="togglePlay()" aria-label="Play">{ICONS_SVG['play']}</button>
+
+                    <div class="p-controls" id="pControls">
+                        <div class="p-times">
+                            <span id="tCur">0:00</span>
+                            <span id="tDur">0:00</span>
+                        </div>
+                        <div class="p-rail" id="seekRail">
+                            <div class="p-track">
+                                <div class="p-buffered" id="pBuf"></div>
+                                <div class="p-filled" id="pFill"></div>
+                                <div class="p-thumb" id="pThumb"></div>
+                            </div>
+                        </div>
+                        <div class="p-row">
+                            <div class="p-grp">
+                                <button class="ctrl-btn" id="btnPlay" onclick="togglePlay()" title="Play/Pause (Space)">{ICONS_SVG['play']}</button>
+                                <button class="ctrl-btn" onclick="skipBy(-10)" title="Back 10s">{ICONS_SVG['back10']}</button>
+                                <button class="ctrl-btn" onclick="skipBy(10)" title="Forward 10s">{ICONS_SVG['fwd10']}</button>
+                                <button class="ctrl-btn" id="btnMute" onclick="toggleMute()" title="Mute (M)">{ICONS_SVG['vol']}</button>
+                                <input type="range" class="vol-slider" id="volSlider" min="0" max="1" step="0.05" value="1" oninput="setVolume(this.value)">
+                            </div>
+                            <div class="p-grp">
+                                <button class="ctrl-btn" onclick="togglePip()" title="Picture in Picture">{ICONS_SVG['pip']}</button>
+                                <button class="ctrl-btn" id="btnFit" onclick="cycleFit()" title="Screen Fit">{ICONS_SVG['fit']}</button>
+                                <button class="ctrl-btn" id="btnSpeed" onclick="togglePop('popSpeed')" title="Playback Speed">1×</button>
+                                <button class="ctrl-btn" id="btnSub" onclick="togglePop('popSub')" title="Subtitles (CC)">{ICONS_SVG['cc']}</button>
+                                <button class="ctrl-btn amber" id="btnAudio" onclick="togglePop('popAudio')" title="Audio Track">{ICONS_SVG['mic']}<span id="audioTag">AUD</span></button>
+                                <span class="q-pill">{html.escape(video['quality'] or video['ext'])}</span>
+                                <button class="ctrl-btn" onclick="toggleFullscreen()" title="Fullscreen (F)">{ICONS_SVG['fs']}</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Popovers -->
+                    <div class="p-pop" id="popSpeed">
+                        <div class="p-pop-title">Playback Speed</div>
+                        <button class="p-pop-item" onclick="setSpeed(0.5)">0.5×</button>
+                        <button class="p-pop-item" onclick="setSpeed(0.75)">0.75×</button>
+                        <button class="p-pop-item active" onclick="setSpeed(1)">1× Normal</button>
+                        <button class="p-pop-item" onclick="setSpeed(1.25)">1.25×</button>
+                        <button class="p-pop-item" onclick="setSpeed(1.5)">1.5×</button>
+                        <button class="p-pop-item" onclick="setSpeed(2)">2×</button>
+                    </div>
+                    <div class="p-pop" id="popAudio">
+                        <div class="p-pop-title">Audio Track</div>
+                        <div id="audioList">
+                            <button class="p-pop-item active">Default Audio</button>
+                        </div>
+                    </div>
+                    <div class="p-pop" id="popSub">
+                        <div class="p-pop-title">Subtitles / Captions</div>
+                        <div id="subList">
+                            <button class="p-pop-item active" onclick="selectSubtitle('off', this)">Off</button>
+                        </div>
+                        <label class="p-pop-item" style="color:var(--accent);cursor:pointer;border-top:1px solid var(--border);margin-top:4px;padding-top:10px;">
+                            + Load .srt / .vtt file
+                            <input type="file" accept=".srt,.vtt,.sub" style="display:none" onchange="loadLocalSub(event)">
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Below-Player Info Card -->
+                <div class="vinfo-card">
+                    <div class="vinfo-poster">
+                        <div class="art-bg" style="background:{bg_grad}">
+                            <div class="art-monogram" style="color:{video['c3']}">{html.escape(video['initials'])}</div>
+                        </div>
+                        <img class="thumb-frame" alt="" data-vsrc="{stream_url}#t=6">
+                    </div>
+                    <div class="vinfo-body">
+                        <h1 class="vinfo-title">{html.escape(video['title'])}</h1>
+                        <div class="vinfo-badges">
+                            <span class="q-outline">{html.escape(video['quality'] or video['ext'])}</span>
+                            <span class="meta-pill">{html.escape(video['ext'])}</span>
+                            <span class="meta-pill">{html.escape(video['size_str'])}</span>
+                            <span class="meta-pill">{html.escape(video['year'])}</span>
+                        </div>
+                        <div class="vinfo-fname">{html.escape(video['filename'])}</div>
+
+                        <div class="meta-grid">
+                            <div class="meta-blk">
+                                <span class="meta-key">Audio</span>
+                                {lang_pills}
+                            </div>
+                            <div class="meta-blk">
+                                <span class="meta-key">Folder</span>
+                                <span class="meta-pill">📁 {html.escape(video['folder'])}</span>
+                            </div>
+                        </div>
+
+                        <div class="vinfo-actions">
+                            <button class="act-btn vlc" type="button" onclick="openCurrentVideoVlc()">
+                                🎬 Open in VLC
+                            </button>
+                            <a class="act-btn" href="{stream_url}" download="{html.escape(video['filename'])}">
+                                {ICONS_SVG['dl']} Download
+                            </a>
+                            <button class="act-btn" type="button" onclick="copyText(FULL_STREAM_URL)">
+                                🔗 Copy Link
+                            </button>
+                            <button class="act-btn" type="button" id="watchWlBtn" data-label="1" onclick="toggleWatchlist(VIDEO_REL, this)">
+                                🔖 Watchlist
+                            </button>
+                        </div>
+                        <div class="vlc-tip">
+                            💡 Multi-language MKV or embedded subtitles? Click <b>Open in VLC</b> to launch directly with all tracks enabled.
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <aside>
+                <div class="rel-panel-title">More like this</div>
+                <div class="rel-list">{related_block}</div>
+            </aside>
+        </div>
+        {footer_html}
+    </main>
+
+    {vlc_modal_html}
+
+    <script>
+        const VIDEO_REL = {json.dumps(video['url_rel'])};
+        const FULL_STREAM_URL = {json.dumps(full_stream_url)};
+        const M3U_URL = {json.dumps(m3u_url)};
+        const VIDEO_FILENAME = {json.dumps(video['filename'])};
+        function openCurrentVideoVlc() {{
+            openVlcHelper(FULL_STREAM_URL, M3U_URL, VIDEO_FILENAME);
+        }}
+        const band = document.getElementById("playerBand");
+        const vid = document.getElementById("vid");
+        const bigPlay = document.getElementById("bigPlay");
+        const btnPlay = document.getElementById("btnPlay");
+        const btnMute = document.getElementById("btnMute");
+        const seekRail = document.getElementById("seekRail");
+        const pFill = document.getElementById("pFill");
+        const pBuf = document.getElementById("pBuf");
+        const pThumb = document.getElementById("pThumb");
+        const tCur = document.getElementById("tCur");
+        const tDur = document.getElementById("tDur");
+        const PLAY_SVG = {json.dumps(ICONS_SVG['play'])};
+        const PAUSE_SVG = {json.dumps(ICONS_SVG['pause'])};
+        const VOL_SVG = {json.dumps(ICONS_SVG['vol'])};
+        const MUTE_SVG = {json.dumps(ICONS_SVG['mute'])};
+        let isLocked = false;
+        let idleTimer = null;
+        const fitModes = ["contain", "cover", "fill"];
+        let fitIdx = 0;
+
+        function fmtTime(s) {{
+            if (!isFinite(s) || s < 0) return "0:00";
+            s = Math.floor(s);
+            const h = Math.floor(s / 3600);
+            const m = Math.floor((s % 3600) / 60);
+            const sec = s % 60;
+            const ss = sec < 10 ? "0" + sec : sec;
+            if (h > 0) return h + ":" + (m < 10 ? "0" + m : m) + ":" + ss;
+            return m + ":" + ss;
+        }}
+
+        function pokeControls() {{
+            band.classList.remove("idle");
+            clearTimeout(idleTimer);
+            if (!vid.paused && !isLocked) {{
+                idleTimer = setTimeout(() => {{
+                    if (!document.querySelector(".p-pop.open")) band.classList.add("idle");
+                }}, 3200);
+            }}
+        }}
+        band.addEventListener("mousemove", pokeControls);
+        band.addEventListener("touchstart", pokeControls, {{ passive: true }});
+
+        function togglePlay() {{
+            if (isLocked) return;
+            if (vid.paused) vid.play().catch(() => {{}});
+            else vid.pause();
+            pokeControls();
+        }}
+        vid.addEventListener("click", togglePlay);
+        vid.addEventListener("dblclick", () => {{ if (!isLocked) toggleFullscreen(); }});
+        vid.addEventListener("play", () => {{
+            btnPlay.innerHTML = PAUSE_SVG;
+            bigPlay.innerHTML = PAUSE_SVG;
+            bigPlay.classList.add("hidden");
+            pokeControls();
+        }});
+        vid.addEventListener("pause", () => {{
+            btnPlay.innerHTML = PLAY_SVG;
+            bigPlay.innerHTML = PLAY_SVG;
+            bigPlay.classList.remove("hidden");
+            band.classList.remove("idle");
+        }});
+        vid.addEventListener("loadedmetadata", () => {{
+            tDur.innerText = fmtTime(vid.duration);
+            populateAudioTracks();
+        }});
+        vid.addEventListener("timeupdate", () => {{
+            tCur.innerText = fmtTime(vid.currentTime);
+            const pct = vid.duration ? (vid.currentTime / vid.duration) * 100 : 0;
+            pFill.style.width = pct + "%";
+            pThumb.style.left = pct + "%";
+        }});
+        vid.addEventListener("progress", () => {{
+            if (vid.buffered.length && vid.duration) {{
+                const end = vid.buffered.end(vid.buffered.length - 1);
+                pBuf.style.width = Math.min(100, (end / vid.duration) * 100) + "%";
+            }}
+        }});
+
+        function skipBy(sec) {{
+            if (isLocked) return;
+            vid.currentTime = Math.max(0, Math.min(vid.duration || 0, vid.currentTime + sec));
+            showToast((sec > 0 ? "+" : "") + sec + "s");
+            pokeControls();
+        }}
+
+        let scrubbing = false;
+        function seekFromEvent(e) {{
+            const rect = seekRail.getBoundingClientRect();
+            const cx = e.touches ? e.touches[0].clientX : e.clientX;
+            const pct = Math.max(0, Math.min(1, (cx - rect.left) / rect.width));
+            if (vid.duration) vid.currentTime = pct * vid.duration;
+        }}
+        seekRail.addEventListener("mousedown", (e) => {{ scrubbing = true; seekFromEvent(e); }});
+        window.addEventListener("mousemove", (e) => {{ if (scrubbing) seekFromEvent(e); }});
+        window.addEventListener("mouseup", () => {{ scrubbing = false; }});
+        seekRail.addEventListener("touchstart", (e) => {{ seekFromEvent(e); }}, {{ passive: true }});
+
+        function toggleMute() {{
+            vid.muted = !vid.muted;
+            btnMute.innerHTML = vid.muted || vid.volume === 0 ? MUTE_SVG : VOL_SVG;
+        }}
+        function setVolume(v) {{
+            vid.volume = parseFloat(v);
+            vid.muted = vid.volume === 0;
+            btnMute.innerHTML = vid.muted ? MUTE_SVG : VOL_SVG;
+        }}
+        function toggleLock() {{
+            isLocked = !isLocked;
+            band.classList.toggle("locked", isLocked);
+            showToast(isLocked ? "Screen locked (Shift+L to unlock)" : "Screen unlocked");
+        }}
+        function cycleFit() {{
+            fitIdx = (fitIdx + 1) % fitModes.length;
+            vid.style.objectFit = fitModes[fitIdx];
+            showToast("Screen Fit: " + fitModes[fitIdx].toUpperCase());
+        }}
+        function togglePip() {{
+            if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {{}});
+            else if (vid.requestPictureInPicture) vid.requestPictureInPicture().catch(() => showToast("PiP not supported in this browser"));
+        }}
+        function toggleFullscreen() {{
+            if (document.fullscreenElement) document.exitFullscreen().catch(() => {{}});
+            else if (band.requestFullscreen) band.requestFullscreen().catch(() => {{}});
+            else if (vid.webkitEnterFullscreen) vid.webkitEnterFullscreen();
+        }}
+        function closeAllPopovers() {{
+            document.querySelectorAll(".p-pop").forEach(p => p.classList.remove("open"));
+        }}
+        function togglePop(id) {{
+            const el = document.getElementById(id);
+            const was = el.classList.contains("open");
+            closeAllPopovers();
+            if (!was) el.classList.add("open");
+            pokeControls();
+        }}
+        function setSpeed(s) {{
+            vid.playbackRate = s;
+            document.getElementById("btnSpeed").innerText = s + "×";
+            document.querySelectorAll("#popSpeed .p-pop-item").forEach(b => {{
+                b.classList.toggle("active", b.innerText.startsWith(s + "×"));
+            }});
+            closeAllPopovers();
+            showToast("Speed: " + s + "×");
+        }}
+
+        function populateAudioTracks() {{
+            const list = document.getElementById("audioList");
+            const tag = document.getElementById("audioTag");
+            if (vid.audioTracks && vid.audioTracks.length > 0) {{
+                list.innerHTML = "";
+                for (let i = 0; i < vid.audioTracks.length; i++) {{
+                    const t = vid.audioTracks[i];
+                    const lbl = t.label || t.language || ("Track " + (i + 1));
+                    const b = document.createElement("button");
+                    b.className = "p-pop-item" + (t.enabled ? " active" : "");
+                    b.innerText = lbl;
+                    b.onclick = () => {{
+                        for (let j = 0; j < vid.audioTracks.length; j++) vid.audioTracks[j].enabled = (j === i);
+                        populateAudioTracks();
+                        closeAllPopovers();
+                        showToast("Audio: " + lbl);
+                    }};
+                    list.appendChild(b);
+                    if (t.enabled) tag.innerText = (t.language || lbl).slice(0, 3).toUpperCase();
+                }}
+            }} else {{
+                list.innerHTML = '<button class="p-pop-item active" onclick="closeAllPopovers()">Default Audio</button>'
+                    + '<button class="p-pop-item" style="color:#fb923c" onclick="closeAllPopovers();openCurrentVideoVlc()">Use VLC for Dual-Audio</button>';
+            }}
+        }}
+
+        function selectSubtitle(url, btn) {{
+            while (vid.querySelector("track")) vid.removeChild(vid.querySelector("track"));
+            document.querySelectorAll("#subList .p-pop-item").forEach(b => b.classList.remove("active"));
+            if (btn) btn.classList.add("active");
+            if (url === "off") {{
+                for (let i = 0; i < vid.textTracks.length; i++) vid.textTracks[i].mode = "disabled";
+                closeAllPopovers();
+                showToast("Subtitles Off");
+                return;
+            }}
+            const tr = document.createElement("track");
+            tr.kind = "subtitles";
+            tr.label = btn ? btn.innerText : "Subtitles";
+            tr.srclang = "en";
+            tr.src = url;
+            tr.default = true;
+            tr.onload = function() {{ this.track.mode = "showing"; }};
+            vid.appendChild(tr);
+            try {{ if (vid.textTracks.length) vid.textTracks[vid.textTracks.length - 1].mode = "showing"; }} catch (e) {{}}
+            closeAllPopovers();
+            showToast("Subtitles enabled");
+        }}
+
+        function loadLocalSub(ev) {{
+            const file = ev.target.files && ev.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = (e) => {{
+                let txt = e.target.result || "";
+                if (file.name.toLowerCase().endsWith(".srt") || !txt.startsWith("WEBVTT")) {{
+                    const nl = String.fromCharCode(10);
+                    txt = ["WEBVTT", "", ""].join(nl) + txt.replace(new RegExp("(\\d{{2}}:\\d{{2}}:\\d{{2}}),(\\d{{3}})", "g"), "$1.$2");
+                }}
+                const url = URL.createObjectURL(new Blob([txt], {{ type: "text/vtt" }}));
+                const list = document.getElementById("subList");
+                const b = document.createElement("button");
+                b.className = "p-pop-item";
+                b.innerText = file.name;
+                b.onclick = () => selectSubtitle(url, b);
+                list.appendChild(b);
+                selectSubtitle(url, b);
+            }};
+            reader.readAsText(file);
+        }}
+
+        fetch("/api/subtitles?video=" + encodeURIComponent(VIDEO_REL))
+            .then(r => r.json())
+            .then(items => {{
+                if (!Array.isArray(items) || !items.length) return;
+                const list = document.getElementById("subList");
+                items.forEach((it, i) => {{
+                    const b = document.createElement("button");
+                    b.className = "p-pop-item";
+                    b.innerText = it.label;
+                    b.onclick = () => selectSubtitle(it.url, b);
+                    list.appendChild(b);
+                    if (i === 0) selectSubtitle(it.url, b);
+                }});
+            }}).catch(() => {{}});
+
+        document.addEventListener("keydown", (e) => {{
+            const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+            if (tag === "input" || tag === "textarea") return;
+            if (e.shiftKey && e.key.toLowerCase() === "l") {{ toggleLock(); return; }}
+            if (isLocked) return;
+            if (e.code === "Space" || e.key.toLowerCase() === "k") {{ e.preventDefault(); togglePlay(); }}
+            else if (e.key === "ArrowLeft") skipBy(-10);
+            else if (e.key === "ArrowRight") skipBy(10);
+            else if (e.key === "ArrowUp") {{ e.preventDefault(); setVolume(Math.min(1, vid.volume + 0.1)); document.getElementById("volSlider").value = vid.volume; }}
+            else if (e.key === "ArrowDown") {{ e.preventDefault(); setVolume(Math.max(0, vid.volume - 0.1)); document.getElementById("volSlider").value = vid.volume; }}
+            else if (e.key.toLowerCase() === "m") toggleMute();
+            else if (e.key.toLowerCase() === "f") toggleFullscreen();
+        }});
+
+        {COMMON_JS}
+
+        // Sync watchlist button initial state
+        (function() {{
+            const wlBtn = document.getElementById("watchWlBtn");
+            if (wlBtn && getWatchlist().includes(VIDEO_REL)) {{
+                wlBtn.classList.add("saved");
+                wlBtn.innerHTML = "🔖 Saved";
+            }}
+        }})();
+
+        // Auto-start playback smoothly
+        vid.play().catch(() => {{}});
+        initLazyThumbnails();
+    </script>
+</body>
+</html>
+"""
+
+
+# ============================================================================
+# 6. Async HTTP Streaming Server (HTTP 206 Byte-Range + VLC .m3u Endpoint)
+# ============================================================================
+class VideoServerManager:
     def __init__(self):
         self.media_root: Path = Path(get_default_media_dir())
+        self.selected_videos: set[str] | None = None  # Python-only state (never in Flet controls!)
         self.host: str = "0.0.0.0"
         self.port: int = 8080
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -1586,15 +2310,12 @@ class VideoServerManager:
         self.start_error: str | None = None
         self.wakelock = AndroidWakeLockManager()
 
-    def set_config(self, media_root_path: str, port: int):
+    def set_config(self, media_root_path: str, port: int, selected_videos: set[str] | None = None):
         self.media_root = Path(media_root_path).resolve()
         self.port = port
+        self.selected_videos = set(selected_videos) if selected_videos is not None else None
 
     def resolve_safe_path(self, req_path: str) -> Path:
-        """
-        Enforces strict path-traversal security.
-        Ensures the requested relative path stays within self.media_root.
-        """
         clean_rel = req_path.lstrip("/\\")
         target = (self.media_root / clean_rel).resolve()
         base = self.media_root.resolve()
@@ -1604,94 +2325,40 @@ class VideoServerManager:
             raise web.HTTPForbidden(text="Access denied: Path traversal detected")
         return target
 
-    async def handle_api_subtitles(self, request: web.Request) -> web.Response:
-        """Returns matching subtitle files in the same directory as the video."""
-        video_rel = unquote(request.query.get("video", ""))
-        if not video_rel:
-            return web.json_response([])
-        try:
-            target_vid = self.resolve_safe_path(video_rel)
-            if not target_vid.exists():
-                return web.json_response([])
-            parent_d = target_vid.parent
-            stem = target_vid.stem.lower()
-            results = []
-            for entry in os.scandir(parent_d):
-                if entry.is_file():
-                    ext = Path(entry.name).suffix.lower()
-                    if ext in (".srt", ".vtt", ".sub"):
-                        rel = Path(entry.path).relative_to(self.media_root)
-                        url_rel = str(rel).replace(chr(92), "/")
-                        label = entry.name
-                        if ".en." in entry.name.lower() or entry.name.lower().endswith("eng.srt"):
-                            label = "English"
-                        elif ".es." in entry.name.lower():
-                            label = "Spanish"
-                        elif ".hi." in entry.name.lower():
-                            label = "Hindi"
-                        results.append({
-                            "label": label,
-                            "url": f"/subtitle/{quote(url_rel)}"
-                        })
-            return web.json_response(results, headers={"Access-Control-Allow-Origin": "*"})
-        except Exception:
-            return web.json_response([])
-
-    async def handle_subtitle(self, request: web.Request) -> web.Response:
-        """Serves WebVTT subtitle stream, converting SubRip (.srt) on the fly."""
-        rel_path = unquote(request.match_info.get("tail", ""))
-        target = self.resolve_safe_path(rel_path)
-        if not target.exists() or not target.is_file():
-            raise web.HTTPNotFound(text="Subtitle not found")
-        try:
-            with open(target, "r", encoding="utf-8", errors="replace") as f:
-                raw_text = f.read()
-            if target.suffix.lower() == ".srt":
-                vtt_text = srt_to_vtt(raw_text)
-            else:
-                vtt_text = raw_text
-            return web.Response(
-                text=vtt_text,
-                content_type="text/vtt",
-                charset="utf-8",
-                headers={"Access-Control-Allow-Origin": "*"},
-            )
-        except Exception as e:
-            raise web.HTTPInternalServerError(text=f"Error reading subtitle: {e}")
-
-    async def handle_all_videos(self, request: web.Request) -> web.Response:
-        """Serves recursive flat listing of all video files."""
-        host_header = request.host
-        html_content = render_html_page(
-            self.media_root, self.media_root, "", host_header, view_mode="all"
-        )
-        return web.Response(
-            text=html_content,
-            content_type="text/html",
-            headers={"Access-Control-Allow-Origin": "*"},
-        )
+    def _get_videos(self) -> list[dict]:
+        return scan_videos_recursive(self.media_root, self.selected_videos)
 
     async def handle_index(self, request: web.Request) -> web.Response:
-        """Root endpoint: serves root directory listing."""
-        return await self._serve_directory_or_file(request, "")
+        tab = request.query.get("tab", "home")
+        q = request.query.get("q", "")
+        videos = self._get_videos()
+        html_content = render_catalog_page(videos, request.host, active_tab=tab, search_q=q)
+        return web.Response(text=html_content, content_type="text/html", headers={"Access-Control-Allow-Origin": "*"})
 
-    async def handle_browse(self, request: web.Request) -> web.Response:
-        """Subdirectory browsing endpoint."""
-        rel_path = unquote(request.match_info.get("tail", ""))
-        return await self._serve_directory_or_file(request, rel_path)
-
-    async def handle_video(self, request: web.Request) -> web.StreamResponse:
-        """Direct video streaming endpoint with native HTTP byte range support."""
-        rel_path = unquote(request.match_info.get("tail", ""))
+    async def handle_watch(self, request: web.Request) -> web.Response:
+        rel_path = unquote(request.match_info.get("tail", "")).replace("\\", "/")
         target = self.resolve_safe_path(rel_path)
-
         if not target.exists() or not target.is_file():
             raise web.HTTPNotFound(text="Video file not found")
+        if self.selected_videos is not None and rel_path not in self.selected_videos:
+            raise web.HTTPForbidden(text="Video is not selected for sharing")
+        stat = target.stat()
+        video = parse_video_meta(target.name, stat.st_size, stat.st_mtime, rel_path)
+        all_vids = self._get_videos()
+        related = [v for v in all_vids if v["url_rel"] != rel_path]
+        related.sort(key=lambda v: (v["folder"] != video["folder"], -v["mtime"]))
+        html_content = render_watch_page(video, related, request.host)
+        return web.Response(text=html_content, content_type="text/html", headers={"Access-Control-Allow-Origin": "*"})
 
+    async def handle_video(self, request: web.Request) -> web.StreamResponse:
+        rel_path = unquote(request.match_info.get("tail", "")).replace("\\", "/")
+        target = self.resolve_safe_path(rel_path)
+        if not target.exists() or not target.is_file():
+            raise web.HTTPNotFound(text="Video file not found")
+        if self.selected_videos is not None and rel_path not in self.selected_videos:
+            raise web.HTTPForbidden(text="Video is not selected for sharing")
         ext = target.suffix.lower()
         content_type = EXTRA_MIME_TYPES.get(ext) or mimetypes.guess_type(target.name)[0] or "video/mp4"
-
-        # web.FileResponse natively handles 'Range: bytes=...' headers with HTTP 206
         response = web.FileResponse(target)
         response.content_type = content_type
         response.headers["Accept-Ranges"] = "bytes"
@@ -1699,91 +2366,87 @@ class VideoServerManager:
         response.headers["Access-Control-Allow-Headers"] = "Range, Content-Type"
         return response
 
-    async def _serve_directory_or_file(
-        self, request: web.Request, rel_path: str
-    ) -> web.Response:
+    async def handle_vlc_single(self, request: web.Request) -> web.Response:
+        """Downloads a single-video .m3u file that opens immediately in desktop VLC with 1 click."""
+        rel_path = unquote(request.match_info.get("tail", "")).replace("\\", "/")
         target = self.resolve_safe_path(rel_path)
-
-        if not target.exists():
-            raise web.HTTPNotFound(text="Path does not exist")
-
-        if target.is_file():
-            # If user directly browsed to a file
-            response = web.FileResponse(target)
-            response.headers["Accept-Ranges"] = "bytes"
-            response.headers["Access-Control-Allow-Origin"] = "*"
-            return response
-
-        # Target is a directory: generate HTML view
-        host_header = request.host
-        view_mode = request.query.get("view", "folders")
-        html_content = render_html_page(
-            self.media_root, target, rel_path, host_header, view_mode=view_mode
-        )
+        if not target.exists() or not target.is_file():
+            raise web.HTTPNotFound(text="Video file not found")
+        if self.selected_videos is not None and rel_path not in self.selected_videos:
+            raise web.HTTPForbidden(text="Video is not selected for sharing")
+        stream_url = f"http://{request.host}/video/{quote(rel_path)}"
+        m3u_text = f"#EXTM3U\n#EXTINF:-1,{target.name}\n{stream_url}\n"
+        safe_m3u_name = re.sub(r'[^A-Za-z0-9._\- ]+', '_', target.stem)[:60].strip() or "video"
         return web.Response(
-            text=html_content,
-            content_type="text/html",
-            headers={"Access-Control-Allow-Origin": "*"},
-        )
-
-    async def handle_playlist(self, request: web.Request) -> web.Response:
-        """
-        Generates an #EXTM3U playlist by recursively scanning the media directory.
-        Allows VLC Media Player or smart TV players to stream the entire movie library.
-        """
-        sub_path = request.query.get("path", "")
-        start_dir = self.resolve_safe_path(sub_path)
-        if not start_dir.exists() or not start_dir.is_dir():
-            start_dir = self.media_root
-
-        host_header = request.host
-
-        m3u_lines = ["#EXTM3U"]
-        try:
-            for root, dirs, files in os.walk(start_dir):
-                # Exclude hidden directories
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
-                for fname in sorted(files):
-                    if fname.startswith("."):
-                        continue
-                    ext = Path(fname).suffix.lower()
-                    if ext in VIDEO_EXTENSIONS:
-                        full_fpath = Path(root) / fname
-                        try:
-                            rel = full_fpath.relative_to(self.media_root)
-                            url_rel = str(rel).replace(chr(92), "/")
-                            stream_url = f"http://{host_header}/video/{quote(url_rel)}"
-                            m3u_lines.append(f"#EXTINF:-1,{fname}")
-                            m3u_lines.append(stream_url)
-                        except Exception:
-                            continue
-        except Exception as err:
-            m3u_lines.append(f"# Error generating playlist: {err}")
-
-        playlist_content = "\n".join(m3u_lines) + "\n"
-        return web.Response(
-            text=playlist_content,
+            text=m3u_text,
             content_type="audio/x-mpegurl",
             charset="utf-8",
             headers={
-                "Content-Disposition": 'inline; filename="playlist.m3u"',
+                "Content-Disposition": f'attachment; filename="{safe_m3u_name}.m3u"',
+                "Access-Control-Allow-Origin": "*",
+            },
+        )
+
+    async def handle_api_subtitles(self, request: web.Request) -> web.Response:
+        video_rel = unquote(request.query.get("video", "")).replace("\\", "/")
+        if not video_rel:
+            return web.json_response([])
+        try:
+            target_vid = self.resolve_safe_path(video_rel)
+            if not target_vid.exists():
+                return web.json_response([])
+            results = []
+            for entry in os.scandir(target_vid.parent):
+                if entry.is_file() and Path(entry.name).suffix.lower() in (".srt", ".vtt", ".sub"):
+                    rel = Path(entry.path).relative_to(self.media_root)
+                    url_rel = str(rel).replace("\\", "/")
+                    low = entry.name.lower()
+                    label = entry.name
+                    if ".en." in low or low.endswith("eng.srt"):
+                        label = "English"
+                    elif ".hi." in low or low.endswith("hin.srt"):
+                        label = "Hindi"
+                    elif ".es." in low:
+                        label = "Spanish"
+                    results.append({"label": label, "url": f"/subtitle/{quote(url_rel)}"})
+            return web.json_response(results, headers={"Access-Control-Allow-Origin": "*"})
+        except Exception:
+            return web.json_response([])
+
+    async def handle_subtitle(self, request: web.Request) -> web.Response:
+        rel_path = unquote(request.match_info.get("tail", ""))
+        target = self.resolve_safe_path(rel_path)
+        if not target.exists() or not target.is_file():
+            raise web.HTTPNotFound(text="Subtitle not found")
+        try:
+            raw_text = target.read_text(encoding="utf-8", errors="replace")
+            vtt_text = srt_to_vtt(raw_text) if target.suffix.lower() == ".srt" else raw_text
+            return web.Response(text=vtt_text, content_type="text/vtt", charset="utf-8", headers={"Access-Control-Allow-Origin": "*"})
+        except Exception as e:
+            raise web.HTTPInternalServerError(text=f"Error reading subtitle: {e}")
+
+    async def handle_playlist(self, request: web.Request) -> web.Response:
+        videos = self._get_videos()
+        lines = ["#EXTM3U"]
+        for v in videos:
+            lines.append(f"#EXTINF:-1,{v['filename']}")
+            lines.append(f"http://{request.host}/video/{quote(v['url_rel'])}")
+        return web.Response(
+            text="\n".join(lines) + "\n",
+            content_type="audio/x-mpegurl",
+            charset="utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="7Stream-Playlist.m3u"',
                 "Access-Control-Allow-Origin": "*",
             },
         )
 
     async def handle_health(self, request: web.Request) -> web.Response:
-        """Health check endpoint."""
-        return web.json_response({
-            "status": "ok",
-            "server": "7Stream",
-            "root": str(self.media_root),
-        })
+        return web.json_response({"status": "ok", "server": "7Stream", "author": "Salman Sarod"})
 
     def start(self) -> tuple[bool, str]:
-        """Starts the server in a daemon background thread."""
         if self.is_running:
             return True, "Already running"
-
         if not self.media_root.exists():
             try:
                 self.media_root.mkdir(parents=True, exist_ok=True)
@@ -1796,13 +2459,14 @@ class VideoServerManager:
         def run_thread():
             self.loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self.loop)
-
             app = web.Application()
             app.router.add_get("/", self.handle_index)
-            app.router.add_get("/all", self.handle_all_videos)
+            app.router.add_get("/all", self.handle_index)
             app.router.add_get("/browse", self.handle_index)
-            app.router.add_get(r"/browse/{tail:.*}", self.handle_browse)
+            app.router.add_get(r"/browse/{tail:.*}", self.handle_index)
+            app.router.add_get(r"/watch/{tail:.*}", self.handle_watch)
             app.router.add_get(r"/video/{tail:.*}", self.handle_video)
+            app.router.add_get(r"/vlc/{tail:.*}", self.handle_vlc_single)
             app.router.add_get(r"/subtitle/{tail:.*}", self.handle_subtitle)
             app.router.add_get("/api/subtitles", self.handle_api_subtitles)
             app.router.add_get("/playlist.m3u", self.handle_playlist)
@@ -1820,7 +2484,6 @@ class VideoServerManager:
                 self.is_running = False
                 startup_event.set()
                 return
-
             try:
                 self.loop.run_forever()
             finally:
@@ -1829,15 +2492,13 @@ class VideoServerManager:
 
         self.thread = threading.Thread(target=run_thread, daemon=True)
         self.thread.start()
-
-        startup_event.wait(timeout=3.0)
+        startup_event.wait(timeout=3.5)
         if self.is_running:
             self.wakelock.acquire()
-            return True, "Server started successfully"
+            return True, "Server started"
         return False, self.start_error or "Failed to start server"
 
     def stop(self):
-        """Stops the server cleanly."""
         if not self.is_running or not self.loop:
             return
 
@@ -1855,64 +2516,70 @@ class VideoServerManager:
 
 
 # ============================================================================
-# 5. Modern Flet Mobile GUI Application (Cinematic Dark Redesign)
+# 7. Flet Mobile GUI Application (Native Permissions + Video-Only Picker)
 # ============================================================================
 def build_app(page: ft.Page):
     page.title = "7Stream - by Salman Sarod"
     page.theme_mode = ft.ThemeMode.DARK
-    page.bgcolor = "#070a12"
+    page.bgcolor = "#0a0c12"
     page.padding = 16
     page.scroll = ft.ScrollMode.AUTO
 
-    # Register Flet Clipboard Service
+    # Platform detection
+    is_android = is_android_device() or (
+        page.platform in (ft.PagePlatform.ANDROID, ft.PagePlatform.ANDROID_TV)
+    )
+
+    # Register Flet Clipboard service
     clipboard = ft.Clipboard()
     try:
         page.services.append(clipboard)
     except Exception:
         pass
 
-    # Android background execution & lifecycle management
-    def on_app_lifecycle(e):
-        pass
-
-    try:
-        page.on_app_lifecycle_state_change = on_app_lifecycle
-    except Exception:
-        pass
+    # Register native Flet PermissionHandler service (Android/iOS/Windows/Web)
+    perm_handler = None
+    if HAS_FPH and fph is not None:
+        try:
+            perm_handler = fph.PermissionHandler()
+            page.services.append(perm_handler)
+        except Exception:
+            perm_handler = None
 
     server = VideoServerManager()
-    active_mode = "hotspot"  # 'hotspot' or 'wifi'
+    active_mode = "hotspot"
     current_detected_ip = detect_ip(active_mode)
 
-    # Safe cross-version border helper
+    # Video-only selection state (stored strictly in Python, NEVER in Flet props)
+    selection_state = {
+        "root": "/storage/emulated/0" if is_android else get_default_media_dir(),
+        "selected": None,      # None = ALL videos under root; set[str] = specific video rel paths
+        "all_videos": [],      # cached list[dict]
+        "perm_granted": not is_android,
+        "perm_permanent": False,
+        "is_busy": False,
+    }
+
     def make_border(color, width: float = 1.0):
         try:
-            if hasattr(ft, "Border"):
-                return ft.Border(
-                    top=ft.BorderSide(width, color),
-                    right=ft.BorderSide(width, color),
-                    bottom=ft.BorderSide(width, color),
-                    left=ft.BorderSide(width, color),
-                )
+            return ft.Border(
+                top=ft.BorderSide(width, color),
+                right=ft.BorderSide(width, color),
+                bottom=ft.BorderSide(width, color),
+                left=ft.BorderSide(width, color),
+            )
         except Exception:
-            pass
-        return None
+            return None
 
-    # Snackbar notification
     def notify(msg: str):
         try:
-            sb = ft.SnackBar(content=ft.Text(msg, color="#ffffff", size=13), bgcolor="#1e293b")
+            sb = ft.SnackBar(content=ft.Text(msg, color="#ffffff", size=13), bgcolor="#191f2e")
             if hasattr(page, "show_dialog"):
                 try:
                     page.show_dialog(sb)
                     return
                 except Exception:
                     pass
-            if hasattr(page, "snack_bar"):
-                page.snack_bar = sb
-                sb.open = True
-                page.update()
-                return
             if hasattr(page, "overlay"):
                 page.overlay.append(sb)
                 sb.open = True
@@ -1920,209 +2587,204 @@ def build_app(page: ft.Page):
         except Exception:
             pass
 
-    # Robust multi-engine Clipboard Copy
     def copy_to_clipboard(text_val: str):
         try:
             page.run_task(clipboard.set, text_val)
         except Exception:
             pass
-
-        try:
-            from jnius import autoclass
-            app = None
-            try:
-                ActivityThread = autoclass("android.app.ActivityThread")
-                app = ActivityThread.currentApplication()
-            except Exception:
-                pass
-            if not app:
-                for act_class in [
-                    "org.kivy.android.PythonActivity",
-                    "com.salmansarod.sevenstream.MainActivity",
-                    "com.sevenstream.app.MainActivity",
-                    "io.flutter.embedding.android.FlutterActivity",
-                ]:
-                    try:
-                        act = autoclass(act_class).mActivity
-                        if act:
-                            app = act
-                            break
-                    except Exception:
-                        pass
-            if app:
-                Context = autoclass("android.content.Context")
-                ClipData = autoclass("android.content.ClipData")
-                cm = app.getSystemService(Context.CLIPBOARD_SERVICE)
-                clip = ClipData.newPlainText("7Stream", text_val)
-                cm.setPrimaryClip(clip)
-        except Exception:
-            pass
-
         notify(f"Copied: {text_val}")
 
-    # Launch VLC Player on Android
-    def launch_vlc_app(stream_url: str):
-        try:
-            from jnius import autoclass
-            app = None
+    def safe_show_dialog(dlg):
+        if hasattr(page, "show_dialog"):
             try:
-                ActivityThread = autoclass("android.app.ActivityThread")
-                app = ActivityThread.currentApplication()
-            except Exception:
-                pass
-            if not app:
-                for act_class in [
-                    "org.kivy.android.PythonActivity",
-                    "com.salmansarod.sevenstream.MainActivity",
-                    "com.sevenstream.app.MainActivity",
-                    "io.flutter.embedding.android.FlutterActivity",
-                ]:
-                    try:
-                        act = autoclass(act_class).mActivity
-                        if act:
-                            app = act
-                            break
-                    except Exception:
-                        pass
-            if app:
-                Intent = autoclass("android.content.Intent")
-                Uri = autoclass("android.net.Uri")
-                intent = Intent(Intent.ACTION_VIEW)
-                intent.setDataAndType(Uri.parse(stream_url), "video/*")
-                intent.setPackage("org.videolan.vlc")
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                app.startActivity(intent)
-                notify("Launching VLC Player...")
+                page.show_dialog(dlg)
                 return
-        except Exception:
-            pass
-
-        copy_to_clipboard(stream_url)
-        notify("VLC playlist link copied! Open VLC > Stream to play.")
-
-    # Android Background Battery Optimization Settings
-    def open_battery_settings(e):
-        try:
-            from jnius import autoclass
-            app = None
-            try:
-                ActivityThread = autoclass("android.app.ActivityThread")
-                app = ActivityThread.currentApplication()
             except Exception:
                 pass
-            if not app:
-                for act_class in [
-                    "org.kivy.android.PythonActivity",
-                    "com.salmansarod.sevenstream.MainActivity",
-                    "com.sevenstream.app.MainActivity",
-                    "io.flutter.embedding.android.FlutterActivity",
-                ]:
-                    try:
-                        act = autoclass(act_class).mActivity
-                        if act:
-                            app = act
-                            break
-                    except Exception:
-                        pass
-            if app:
-                Intent = autoclass("android.content.Intent")
-                Settings = autoclass("android.provider.Settings")
-                Uri = autoclass("android.net.Uri")
-                pkg_name = app.getPackageName()
+        page.dialog = dlg
+        dlg.open = True
+        page.update()
+
+    def safe_close_dialog(dlg=None):
+        if hasattr(page, "pop_dialog"):
+            try:
+                page.pop_dialog()
+                return
+            except Exception:
+                pass
+        if dlg:
+            dlg.open = False
+        page.update()
+
+    # ── Native In-App Android Permission Flow (Zero Manual Settings!) ──
+    perm_badge_icon = ft.Icon(ft.Icons.VERIFIED_USER_ROUNDED if not is_android else ft.Icons.SECURITY_ROUNDED,
+                              color="#22c55e" if not is_android else "#f59e0b", size=18)
+    perm_badge_title = ft.Text(
+        "Storage Access Ready" if not is_android else "Video Permission Required",
+        size=12, weight=ft.FontWeight.BOLD,
+        color="#22c55e" if not is_android else "#f59e0b",
+    )
+    perm_badge_sub = ft.Text(
+        "Ready to stream your videos." if not is_android else "Tap 'Allow Videos' for a 1-tap native popup.",
+        size=11, color="#8b95ad",
+    )
+    perm_allow_btn = ft.FilledButton(
+        content=ft.Text("Allow Videos", size=12, weight=ft.FontWeight.BOLD, color="#111111"),
+        bgcolor="#f59e0b",
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+    )
+    perm_battery_btn = ft.FilledButton(
+        content=ft.Text("No Sleep", size=12, weight=ft.FontWeight.W_600, color="#38bdf8"),
+        bgcolor="#191f2e",
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+    )
+    perm_settings_btn = ft.TextButton(
+        content=ft.Text("App Settings", size=11, color="#8b95ad"),
+        visible=False,
+    )
+
+    def refresh_perm_ui(granted: bool, permanent: bool = False, status_note: str = ""):
+        selection_state["perm_granted"] = granted
+        selection_state["perm_permanent"] = permanent
+        if granted:
+            perm_badge_icon.name = ft.Icons.CHECK_CIRCLE_ROUNDED
+            perm_badge_icon.color = "#22c55e"
+            perm_badge_title.value = "Video Storage Allowed"
+            perm_badge_title.color = "#22c55e"
+            perm_badge_sub.value = status_note or "All video folders are accessible."
+            perm_allow_btn.visible = False
+            perm_settings_btn.visible = False
+        elif permanent:
+            perm_badge_icon.name = ft.Icons.ERROR_ROUNDED
+            perm_badge_icon.color = "#ef4444"
+            perm_badge_title.value = "Permission Blocked"
+            perm_badge_title.color = "#ef4444"
+            perm_badge_sub.value = status_note or "Tap App Settings > Permissions > Videos > Allow."
+            perm_allow_btn.visible = False
+            perm_settings_btn.visible = True
+        else:
+            perm_badge_icon.name = ft.Icons.SECURITY_ROUNDED
+            perm_badge_icon.color = "#f59e0b"
+            perm_badge_title.value = "Video Permission Needed"
+            perm_badge_title.color = "#f59e0b"
+            perm_badge_sub.value = status_note or "Tap Allow Videos to grant access directly."
+            perm_allow_btn.visible = True
+            perm_settings_btn.visible = False
+        page.update()
+
+    async def check_and_request_permissions(auto_prompt: bool = False):
+        if not is_android:
+            refresh_perm_ui(True, False, "Desktop mode — full access enabled.")
+            refresh_video_library()
+            return
+        if not perm_handler or not fph:
+            # Fallback if extension not installed
+            refresh_perm_ui(False, True, "Tap App Settings > Permissions > Videos > Allow.")
+            return
+
+        granted = False
+        permanent = False
+        try:
+            # 1. Check existing status silently first
+            for p_enum in (fph.Permission.VIDEOS, fph.Permission.STORAGE, fph.Permission.MANAGE_EXTERNAL_STORAGE):
                 try:
-                    intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                    intent.setData(Uri.parse(f"package:{pkg_name}"))
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    app.startActivity(intent)
-                    notify("Set 7Stream to Unrestricted in Battery settings")
-                    return
+                    st = await perm_handler.get_status(p_enum)
+                    if st in (fph.PermissionStatus.GRANTED, fph.PermissionStatus.LIMITED):
+                        granted = True
+                        break
                 except Exception:
-                    intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    app.startActivity(intent)
-                    notify("Set 7Stream to Unrestricted in Battery settings")
-                    return
-        except Exception:
-            pass
-        notify("Phone Settings > Apps > 7Stream > Battery > Set to Unrestricted")
+                    continue
 
-    # Android Direct Storage Permission Request
-    def trigger_direct_permission_request(e=None):
-        try:
-            from jnius import autoclass
-            app = None
-            try:
-                ActivityThread = autoclass("android.app.ActivityThread")
-                app = ActivityThread.currentApplication()
-            except Exception:
-                pass
-            if not app:
-                for act_class in [
-                    "org.kivy.android.PythonActivity",
-                    "com.salmansarod.sevenstream.MainActivity",
-                    "com.sevenstream.app.MainActivity",
-                    "io.flutter.embedding.android.FlutterActivity",
-                ]:
-                    try:
-                        act = autoclass(act_class).mActivity
-                        if act:
-                            app = act
-                            break
-                    except Exception:
-                        pass
-            if app:
-                pkg_name = app.getPackageName()
-                Intent = autoclass("android.content.Intent")
-                Settings = autoclass("android.provider.Settings")
-                Uri = autoclass("android.net.Uri")
-                Build = autoclass("android.os.Build")
-
-                # Android 11+ (API 30+) All Files Access Direct System Toggle
-                if Build.VERSION.SDK_INT >= 30:
-                    try:
-                        intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                        intent.setData(Uri.parse(f"package:{pkg_name}"))
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        app.startActivity(intent)
-                        notify("Please turn 'Allow access to manage all files' ON.")
-                        return
-                    except Exception:
-                        pass
-
-                # App Details Settings (Permissions -> Allow)
+            if not granted and auto_prompt:
+                # 2. Request native Android 13+ VIDEOS popup directly in-app!
                 try:
-                    intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                    intent.setData(Uri.parse(f"package:{pkg_name}"))
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    app.startActivity(intent)
-                    notify("Tap 'Permissions' > Allow 'Files and Media'")
-                    return
+                    st_vid = await perm_handler.request(fph.Permission.VIDEOS)
+                    if st_vid in (fph.PermissionStatus.GRANTED, fph.PermissionStatus.LIMITED):
+                        granted = True
+                    elif st_vid == fph.PermissionStatus.PERMANENTLY_DENIED:
+                        permanent = True
                 except Exception:
                     pass
-        except Exception:
-            pass
-        notify("Open Settings > Apps > 7Stream > Permissions > Allow.")
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 1. TOP HEADER & APP BRANDING (Salman Sarod)
-    # ──────────────────────────────────────────────────────────────────────────
+                # 3. If Android <= 12 (API <= 32), VIDEOS may return denied/none -> request STORAGE popup
+                if not granted:
+                    try:
+                        st_sto = await perm_handler.request(fph.Permission.STORAGE)
+                        if st_sto in (fph.PermissionStatus.GRANTED, fph.PermissionStatus.LIMITED):
+                            granted = True
+                            permanent = False
+                        elif st_sto == fph.PermissionStatus.PERMANENTLY_DENIED:
+                            permanent = True
+                    except Exception:
+                        pass
+
+            refresh_perm_ui(granted, permanent)
+            if granted:
+                if auto_prompt:
+                    notify("✅ Video permission granted! Scanning your videos...")
+                refresh_video_library()
+            elif auto_prompt and permanent:
+                notify("Permission blocked. Tap 'App Settings' to enable Videos.")
+        except Exception as ex:
+            refresh_perm_ui(False, False, f"Permission check: {ex}")
+
+    async def request_full_storage_access():
+        if not perm_handler or not fph:
+            notify("Open Settings > Apps > 7Stream > Permissions > Videos > Allow")
+            return
+        try:
+            st = await perm_handler.request(fph.Permission.MANAGE_EXTERNAL_STORAGE)
+            if st == fph.PermissionStatus.GRANTED:
+                refresh_perm_ui(True, False, "Full device storage access enabled.")
+                refresh_video_library()
+                notify("✅ Full storage access enabled!")
+            else:
+                await perm_handler.open_app_settings()
+        except Exception:
+            try:
+                await perm_handler.open_app_settings()
+            except Exception:
+                notify("Open Settings > Apps > 7Stream > Permissions > Videos > Allow")
+
+    async def request_battery_unrestricted():
+        if not is_android or not perm_handler or not fph:
+            notify("Battery optimization not needed on desktop.")
+            return
+        try:
+            st = await perm_handler.request(fph.Permission.IGNORE_BATTERY_OPTIMIZATIONS)
+            if st == fph.PermissionStatus.GRANTED:
+                notify("⚡ Background streaming unlocked! Server won't sleep.")
+            else:
+                notify("Set Battery to Unrestricted for nonstop streaming.")
+        except Exception:
+            notify("Set Battery to Unrestricted in App Info for nonstop streaming.")
+
+    perm_allow_btn.on_click = lambda e: page.run_task(check_and_request_permissions, True)
+    perm_battery_btn.on_click = lambda e: page.run_task(request_battery_unrestricted)
+    perm_settings_btn.on_click = lambda e: page.run_task(request_full_storage_access)
+
+    # ── 1. Top Header (Salman Sarod Branding) ──
     logo_path = Path(__file__).resolve().parent / "assets" / "logo.png"
     if logo_path.exists():
-        brand_icon = ft.Image(
-            src=str(logo_path), width=44, height=44,
-            border_radius=12, fit=ft.BoxFit.CONTAIN,
-        )
+        brand_icon = ft.Image(src=str(logo_path), width=42, height=42, border_radius=12, fit=ft.BoxFit.CONTAIN)
     else:
-        brand_icon = ft.Text("🎬", size=32)
+        brand_icon = ft.Container(
+            content=ft.Text("7S", size=16, weight=ft.FontWeight.W_900, color="#111111"),
+            bgcolor="#f59e0b", width=42, height=42, border_radius=12, alignment=ft.Alignment(0, 0),
+        )
 
-    status_pill_dot = ft.Container(width=8, height=8, border_radius=4, bgcolor="#94a3b8")
-    status_pill_text = ft.Text("OFFLINE", size=11, weight=ft.FontWeight.BOLD, color="#94a3b8")
+    status_pill_dot = ft.Container(
+        width=8, height=8, border_radius=4, bgcolor="#8b95ad",
+        animate=ft.Animation(250, ft.AnimationCurve.EASE_OUT),
+    )
+    status_pill_text = ft.Text("OFFLINE", size=11, weight=ft.FontWeight.BOLD, color="#8b95ad")
     status_pill = ft.Container(
         content=ft.Row([status_pill_dot, status_pill_text], spacing=6, alignment=ft.MainAxisAlignment.CENTER),
-        bgcolor="#141c2e",
+        bgcolor="#131722",
         padding=ft.Padding(top=6, bottom=6, left=12, right=12),
         border_radius=20,
-        border=make_border("#233554"),
+        border=make_border("#1f273a"),
+        animate=ft.Animation(250, ft.AnimationCurve.EASE_OUT),
     )
 
     top_header = ft.Container(
@@ -2131,43 +2793,38 @@ def build_app(page: ft.Page):
                 brand_icon,
                 ft.Column([
                     ft.Row([
-                        ft.Text("7Stream", size=22, weight=ft.FontWeight.BOLD, color="#ffffff"),
+                        ft.Text("7Stream", size=21, weight=ft.FontWeight.BOLD, color="#ffffff"),
                         ft.Container(
-                            content=ft.Text("PRO", size=10, weight=ft.FontWeight.BOLD, color="#0c4a6e"),
-                            bgcolor="#38bdf8",
+                            content=ft.Text("4U", size=10, weight=ft.FontWeight.W_900, color="#111111"),
+                            bgcolor="#f59e0b",
                             padding=ft.Padding(top=2, bottom=2, left=6, right=6),
                             border_radius=6,
                         ),
                     ], spacing=6),
-                    ft.Text("Developed by Salman Sarod", size=11, weight=ft.FontWeight.W_500, color="#38bdf8"),
-                ], spacing=2),
+                    ft.Text("Developed by Salman Sarod", size=11, weight=ft.FontWeight.W_500, color="#f59e0b"),
+                ], spacing=1),
             ], spacing=12),
             status_pill,
         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-        padding=ft.Padding(top=4, bottom=8, left=0, right=0),
+        padding=ft.Padding(top=2, bottom=4, left=0, right=0),
     )
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 2. CONNECTION MODE TOGGLE (Hotspot vs Wi-Fi)
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── 2. Connection Mode Toggle ──
     mode_hotspot_btn = ft.FilledButton(
-        "📡  Offline Hotspot",
-        bgcolor="#2563eb",
-        color="#ffffff",
+        content=ft.Text("📡  Offline Hotspot", size=12, weight=ft.FontWeight.BOLD, color="#111111"),
+        bgcolor="#f59e0b",
         style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
         expand=True,
     )
     mode_wifi_btn = ft.FilledButton(
-        "📶  Home Wi-Fi",
-        bgcolor="#141c2e",
-        color="#94a3b8",
+        content=ft.Text("📶  Home Wi-Fi", size=12, weight=ft.FontWeight.W_600, color="#8b95ad"),
+        bgcolor="#191f2e",
         style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
         expand=True,
     )
-
     mode_tip_text = ft.Text(
-        "Works 100% offline without mobile data or internet router.",
-        size=11, color="#64748b", text_align=ft.TextAlign.CENTER,
+        "100% offline — connect laptop or TV to your phone's hotspot.",
+        size=11, color="#8b95ad", text_align=ft.TextAlign.CENTER,
     )
 
     def select_mode(m: str):
@@ -2175,17 +2832,17 @@ def build_app(page: ft.Page):
         active_mode = m
         current_detected_ip = detect_ip(active_mode)
         if m == "hotspot":
-            mode_hotspot_btn.bgcolor = "#2563eb"
-            mode_hotspot_btn.color = "#ffffff"
-            mode_wifi_btn.bgcolor = "#141c2e"
-            mode_wifi_btn.color = "#94a3b8"
-            mode_tip_text.value = "Works 100% offline without mobile data. Connect TV/PC to phone's hotspot."
+            mode_hotspot_btn.bgcolor = "#f59e0b"
+            mode_hotspot_btn.content = ft.Text("📡  Offline Hotspot", size=12, weight=ft.FontWeight.BOLD, color="#111111")
+            mode_wifi_btn.bgcolor = "#191f2e"
+            mode_wifi_btn.content = ft.Text("📶  Home Wi-Fi", size=12, weight=ft.FontWeight.W_600, color="#8b95ad")
+            mode_tip_text.value = "100% offline — connect laptop or TV to your phone's hotspot."
         else:
-            mode_wifi_btn.bgcolor = "#2563eb"
-            mode_wifi_btn.color = "#ffffff"
-            mode_hotspot_btn.bgcolor = "#141c2e"
-            mode_hotspot_btn.color = "#94a3b8"
-            mode_tip_text.value = "Connect phone and TV/PC to the same Wi-Fi router network."
+            mode_wifi_btn.bgcolor = "#f59e0b"
+            mode_wifi_btn.content = ft.Text("📶  Home Wi-Fi", size=12, weight=ft.FontWeight.BOLD, color="#111111")
+            mode_hotspot_btn.bgcolor = "#191f2e"
+            mode_hotspot_btn.content = ft.Text("📡  Offline Hotspot", size=12, weight=ft.FontWeight.W_600, color="#8b95ad")
+            mode_tip_text.value = "Connect phone and laptop/TV to the same Wi-Fi router."
         update_url_and_qr()
         page.update()
 
@@ -2197,59 +2854,32 @@ def build_app(page: ft.Page):
             ft.Row([mode_hotspot_btn, mode_wifi_btn], spacing=8),
             mode_tip_text,
         ], spacing=8, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-        bgcolor="#0d1424",
-        padding=12,
-        border_radius=14,
-        border=make_border("#1a2742"),
+        bgcolor="#131722", padding=12, border_radius=14, border=make_border("#1f273a"),
     )
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 3. STREAMING BROADCAST DECK (URL, QR, VLC)
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── 3. Broadcast Deck (URL + QR) ──
     port_input = ft.TextField(
-        label="Port",
-        value="8080",
-        width=90,
-        keyboard_type=ft.KeyboardType.NUMBER,
-        text_size=13,
-        on_change=lambda e: (_lazy_qr_update()),
+        label="Port", value="8080", width=92,
+        keyboard_type=ft.KeyboardType.NUMBER, text_size=13,
+        border_color="#1f273a", focused_border_color="#f59e0b",
+        on_change=lambda e: (update_url_and_qr(), page.update()),
     )
-
-    url_display = ft.Text(
-        f"http://{current_detected_ip}:8080",
-        size=17,
-        weight=ft.FontWeight.BOLD,
-        color="#38bdf8",
-        selectable=True,
-    )
-
+    url_display = ft.Text(f"http://{current_detected_ip}:8080", size=17, weight=ft.FontWeight.BOLD, color="#f59e0b", selectable=True)
     qr_image = ft.Image(
         src=f"data:image/png;base64,{generate_qr_base64(f'http://{current_detected_ip}:8080')}",
-        width=150,
-        height=150,
-        fit=ft.BoxFit.CONTAIN,
+        width=144, height=144, fit=ft.BoxFit.CONTAIN,
     )
     qr_card = ft.Container(
-        content=qr_image,
-        bgcolor="#ffffff",
-        padding=10,
-        border_radius=14,
-        alignment=ft.Alignment(0, 0),
-        width=170,
-        height=170,
+        content=qr_image, bgcolor="#ffffff", padding=8, border_radius=14,
+        alignment=ft.Alignment(0, 0), width=160, height=160,
     )
-
-    def _lazy_qr_update():
-        update_url_and_qr()
-        page.update()
 
     def update_url_and_qr():
         port_v = (port_input.value or "8080").strip()
         full_u = f"http://{current_detected_ip}:{port_v}"
         url_display.value = full_u
         try:
-            new_b64 = generate_qr_base64(full_u)
-            qr_image.src = f"data:image/png;base64,{new_b64}"
+            qr_image.src = f"data:image/png;base64,{generate_qr_base64(full_u)}"
         except Exception:
             pass
 
@@ -2260,476 +2890,360 @@ def build_app(page: ft.Page):
         page.update()
         notify(f"IP updated: {current_detected_ip}")
 
-    def on_copy_url(e):
-        port_v = (port_input.value or "8080").strip()
-        copy_to_clipboard(f"http://{current_detected_ip}:{port_v}")
-
     broadcast_deck = ft.Container(
         content=ft.Column([
-            ft.Text("BROADCAST ADDRESS", size=10, weight=ft.FontWeight.BOLD, color="#64748b"),
+            ft.Text("STREAMING ADDRESS", size=10, weight=ft.FontWeight.BOLD, color="#8b95ad"),
             ft.Row([
                 url_display,
                 ft.Row([
-                    ft.IconButton(ft.Icons.COPY, tooltip="Copy URL", icon_color="#38bdf8", on_click=on_copy_url),
-                    ft.IconButton(ft.Icons.REFRESH, tooltip="Refresh IP", icon_color="#38bdf8", on_click=on_refresh_ip),
+                    ft.IconButton(ft.Icons.COPY, tooltip="Copy URL", icon_color="#f59e0b", on_click=lambda e: copy_to_clipboard(url_display.value)),
+                    ft.IconButton(ft.Icons.REFRESH, tooltip="Refresh IP", icon_color="#f59e0b", on_click=on_refresh_ip),
                 ], spacing=0),
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-            ft.Container(height=4),
             ft.Row([qr_card], alignment=ft.MainAxisAlignment.CENTER),
-            ft.Text(
-                "Scan with TV or phone camera to watch directly",
-                size=11, color="#64748b", text_align=ft.TextAlign.CENTER,
-            ),
-            ft.Container(height=6),
+            ft.Text("Open the link above on your laptop or Smart TV browser", size=11, color="#8b95ad", text_align=ft.TextAlign.CENTER),
             ft.Row([
                 ft.FilledButton(
-                    "🎬  Open in VLC App",
-                    bgcolor="#f97316",
-                    color="#ffffff",
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=lambda e: launch_vlc_app(f"{url_display.value}/playlist.m3u"),
-                ),
-                ft.FilledButton(
-                    "📋  Copy .m3u Link",
-                    bgcolor="#1e293b",
-                    color="#38bdf8",
+                    content=ft.Text("📋 Copy VLC .m3u Link", size=12, weight=ft.FontWeight.W_600, color="#fb923c"),
+                    bgcolor="#191f2e",
                     style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
                     on_click=lambda e: copy_to_clipboard(f"{url_display.value}/playlist.m3u"),
                 ),
-            ], alignment=ft.MainAxisAlignment.CENTER, spacing=8),
+            ], alignment=ft.MainAxisAlignment.CENTER),
         ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6),
-        bgcolor="#0d1424",
-        padding=16,
-        border_radius=16,
-        border=make_border("#1e2d4a"),
+        bgcolor="#131722", padding=15, border_radius=16, border=make_border("#1f273a"),
     )
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 4. MEDIA LIBRARY & VIDEO RADAR
-    # ──────────────────────────────────────────────────────────────────────────
-    dir_input = ft.TextField(
-        label="Video Folder Path",
-        value=get_default_media_dir(),
-        expand=True,
-        prefix_icon=ft.Icons.FOLDER,
-        text_size=12,
-        hint_text="/storage/emulated/0/Movies",
-        on_change=lambda e: update_folder_stats(),
-    )
-
-    # Radar status indicator
-    radar_title = ft.Text("Scanning media...", size=13, weight=ft.FontWeight.BOLD, color="#38bdf8")
-    radar_subtitle = ft.Text("", size=11, color="#64748b")
-    radar_pill = ft.Container(
+    # ── 4. Videos-Only Media Library (NO Folder Clutter!) ──
+    radar_title = ft.Text("Scanning videos...", size=14, weight=ft.FontWeight.BOLD, color="#f59e0b")
+    radar_subtitle = ft.Text("", size=11, color="#8b95ad")
+    radar_box = ft.Container(
         content=ft.Row([
-            ft.Icon(ft.Icons.VIDEOCAM, color="#38bdf8", size=20),
-            ft.Column([radar_title, radar_subtitle], spacing=1, expand=True),
-        ], spacing=10),
-        bgcolor="#10192e",
-        padding=12,
-        border_radius=12,
-        border=make_border("#1e355c"),
+            ft.Icon(ft.Icons.VIDEO_LIBRARY_ROUNDED, color="#f59e0b", size=24),
+            ft.Column([radar_title, radar_subtitle], spacing=2, expand=True),
+        ], spacing=12),
+        bgcolor="#191f2e", padding=12, border_radius=12, border=make_border("#2a344c"),
     )
 
-    def update_folder_stats():
-        p_str = (dir_input.value or "").strip()
-        if not p_str:
-            radar_title.value = "No Folder Selected"
-            radar_title.color = "#ef4444"
-            radar_subtitle.value = "Tap a preset below or type a directory path"
-            page.update()
-            return
+    def refresh_video_library():
+        root_p = Path(selection_state["root"])
+        vids = scan_videos_recursive(root_p)
+        selection_state["all_videos"] = vids
+        sel = selection_state["selected"]
+        if sel is not None:
+            valid_rels = {v["url_rel"] for v in vids}
+            sel = sel & valid_rels
+            selection_state["selected"] = sel
 
-        p = Path(p_str)
-        if not p.exists():
-            radar_title.value = "Folder Not Found"
-            radar_title.color = "#ef4444"
-            radar_subtitle.value = f"Cannot find: {p_str}"
-            page.update()
-            return
+        active_count = len(vids) if sel is None else len(sel)
+        total_bytes = sum(v["size"] for v in vids if sel is None or v["url_rel"] in sel)
 
-        try:
-            direct_vids = 0
-            direct_size = 0
-            sub_count = 0
-            for e in os.scandir(p):
-                if e.name.startswith("."):
-                    continue
-                if e.is_dir():
-                    sub_count += 1
-                elif e.is_file() and Path(e.name).suffix.lower() in VIDEO_EXTENSIONS:
-                    direct_vids += 1
-                    try:
-                        direct_size += e.stat().st_size
-                    except Exception:
-                        pass
-
-            total_vids = count_videos_in_dir(p)
-            size_str = format_size(direct_size)
-
-            if direct_vids > 0:
-                radar_title.value = f"🎬 {direct_vids} Videos Ready ({size_str})"
-                radar_title.color = "#22c55e"
-                radar_subtitle.value = f"{total_vids} total videos including {sub_count} subfolders"
-            elif total_vids > 0:
-                radar_title.value = f"📁 {total_vids} Videos in Subfolders"
-                radar_title.color = "#38bdf8"
-                radar_subtitle.value = f"Found in {sub_count} subfolders. Use 'All Videos' in browser."
+        if len(vids) > 0:
+            if sel is None:
+                radar_title.value = f"🎬 All {len(vids)} Videos Selected ({format_size(total_bytes)})"
+                radar_subtitle.value = "Only video files are shown and streamed (no empty folders)."
             else:
-                radar_title.value = "⚠️ 0 Videos Found in Folder"
-                radar_title.color = "#f59e0b"
-                radar_subtitle.value = "If you have movies here, check storage permissions below."
-        except Exception as ex:
-            radar_title.value = "Access / Permission Restricted"
-            radar_title.color = "#ef4444"
-            radar_subtitle.value = f"Error: {ex}. Enable storage access below."
-
+                radar_title.value = f"🎬 {active_count} of {len(vids)} Videos Selected ({format_size(total_bytes)})"
+                radar_subtitle.value = "Streaming only your checked video files."
+            radar_title.color = "#22c55e"
+        else:
+            radar_title.value = "No Videos Found Yet"
+            radar_title.color = "#f59e0b"
+            radar_subtitle.value = (
+                "Tap 'Allow Videos' below so 7Stream can load your phone's videos."
+                if is_android else "Tap 'Select Videos' to choose a video folder."
+            )
         page.update()
 
-    # Preset Quick Buttons
-    def set_folder_preset(preset_p: str):
-        dir_input.value = preset_p
-        update_folder_stats()
-        notify(f"Selected: {preset_p}")
+    # Sleek Video-Only Picker Modal (Checkboxes for Videos ONLY — zero folders shown!)
+    def open_video_picker(e):
+        vids = scan_videos_recursive(Path(selection_state["root"]))
+        selection_state["all_videos"] = vids
+        temp_selected = set(vids_rel for vids_rel in (
+            [v["url_rel"] for v in vids] if selection_state["selected"] is None else selection_state["selected"]
+        ))
 
-    is_android = Path("/storage/emulated/0").exists()
-    movies_p = "/storage/emulated/0/Movies" if is_android else str(Path.home() / "Videos")
-    download_p = "/storage/emulated/0/Download" if is_android else str(Path.home() / "Downloads")
-    dcim_p = "/storage/emulated/0/DCIM" if is_android else str(Path.home() / "Pictures")
-    storage_p = "/storage/emulated/0" if is_android else str(Path.home())
+        picker_search = ft.TextField(
+            hint_text="Search videos...",
+            prefix_icon=ft.Icons.SEARCH,
+            height=42, text_size=12,
+            border_color="#1f273a", focused_border_color="#f59e0b",
+        )
+        picker_list = ft.ListView(expand=True, spacing=2, height=300)
+        picker_count = ft.Text("", size=11, color="#f59e0b", weight=ft.FontWeight.BOLD)
 
-    preset_row = ft.Row([
-        ft.FilledButton("🎬 Movies", bgcolor="#141c2e", color="#cbd5e1", on_click=lambda e: set_folder_preset(movies_p)),
-        ft.FilledButton("📥 Download", bgcolor="#141c2e", color="#cbd5e1", on_click=lambda e: set_folder_preset(download_p)),
-        ft.FilledButton("📷 DCIM", bgcolor="#141c2e", color="#cbd5e1", on_click=lambda e: set_folder_preset(dcim_p)),
-        ft.FilledButton("📱 All Storage", bgcolor="#141c2e", color="#cbd5e1", on_click=lambda e: set_folder_preset(storage_p)),
-    ], wrap=True, spacing=6)
+        def rebuild_list():
+            q = (picker_search.value or "").lower().strip()
+            picker_list.controls.clear()
+            visible = [v for v in vids if not q or q in v["filename"].lower() or q in v["title"].lower()]
+            picker_count.value = f"{len(temp_selected)} of {len(vids)} videos selected (Videos Only)"
 
-    # In-App Pure-Python Directory Explorer
-    folder_dialog = None
-    browse_state = {"path": dir_input.value or get_default_media_dir()}
-    folder_list_view = ft.ListView(expand=True, spacing=4, height=280)
-    current_path_text = ft.Text(size=11, color="#38bdf8", weight=ft.FontWeight.BOLD)
-
-    def refresh_folder_list():
-        c_path = Path(browse_state["path"]).resolve()
-        folder_list_view.controls.clear()
-
-        # Up one level
-        if c_path.parent != c_path and str(c_path) not in ("/", "C:" + chr(92)):
-            def go_parent(e, p=c_path.parent):
-                browse_state["path"] = str(p)
-                refresh_folder_list()
-                page.update()
-            folder_list_view.controls.append(
-                ft.ListTile(
-                    leading=ft.Icon(ft.Icons.ARROW_UPWARD, color="#38bdf8", size=20),
-                    title=ft.Text(".. (Up one level)", color="#38bdf8", size=13),
-                    on_click=go_parent,
+            if not visible:
+                picker_list.controls.append(
+                    ft.Container(
+                        content=ft.Text("No videos found matching your search.", size=12, color="#8b95ad"),
+                        padding=16, alignment=ft.Alignment(0, 0),
+                    )
                 )
-            )
+            else:
+                for v in visible[:250]:
+                    rel = v["url_rel"]
+                    cb = ft.Checkbox(
+                        value=(rel in temp_selected),
+                        active_color="#f59e0b",
+                        check_color="#111111",
+                    )
 
-        try:
-            entries = sorted(os.scandir(c_path), key=lambda x: (not x.is_dir(), x.name.lower()))
-            found_dirs = 0
-            found_vids = 0
-
-            for entry in entries:
-                if entry.name.startswith("."):
-                    continue
-                if entry.is_dir():
-                    found_dirs += 1
-                    def on_dir_click(e, d=entry.path):
-                        browse_state["path"] = d
-                        refresh_folder_list()
+                    def on_chk(ev, r=rel, box=cb):
+                        if box.value:
+                            temp_selected.add(r)
+                        else:
+                            temp_selected.discard(r)
+                        picker_count.value = f"{len(temp_selected)} of {len(vids)} videos selected (Videos Only)"
                         page.update()
-                    folder_list_view.controls.append(
-                        ft.ListTile(
-                            leading=ft.Icon(ft.Icons.FOLDER, color="#facc15", size=22),
-                            title=ft.Text(entry.name, size=13, weight=ft.FontWeight.W_500),
-                            subtitle=ft.Text("Folder • Tap to open", size=10, color="#64748b"),
-                            on_click=on_dir_click,
+
+                    cb.on_change = on_chk
+                    badge_txt = f"{v['ext']} · {v['size_short']} · {v['folder']}"
+                    picker_list.controls.append(
+                        ft.Container(
+                            content=ft.Row([
+                                cb,
+                                ft.Icon(ft.Icons.MOVIE_ROUNDED, color="#f59e0b", size=20),
+                                ft.Column([
+                                    ft.Text(v["title"], size=12, weight=ft.FontWeight.W_600, color="#ffffff",
+                                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                    ft.Text(badge_txt, size=10, color="#8b95ad"),
+                                ], spacing=1, expand=True),
+                            ], spacing=6),
+                            padding=ft.Padding(top=4, bottom=4, left=2, right=4),
+                            border_radius=8,
+                            bgcolor="#191f2e",
                         )
                     )
-                elif entry.is_file():
-                    ext = Path(entry.name).suffix.lower()
-                    if ext in VIDEO_EXTENSIONS:
-                        found_vids += 1
-                        try:
-                            f_size = format_size(entry.stat().st_size)
-                        except Exception:
-                            f_size = ""
-                        def on_video_click(e, parent_d=str(c_path)):
-                            dir_input.value = parent_d
-                            if hasattr(page, "pop_dialog"):
-                                try: page.pop_dialog()
-                                except Exception: pass
-                            if folder_dialog: folder_dialog.open = False
-                            update_folder_stats()
-                            notify(f"Selected folder: {parent_d}")
+            page.update()
 
-                        folder_list_view.controls.append(
-                            ft.ListTile(
-                                leading=ft.Icon(ft.Icons.VIDEO_FILE, color="#38bdf8", size=22),
-                                title=ft.Text(entry.name, size=13, color="#f1f5f9"),
-                                subtitle=ft.Text(f"Video • {f_size} • Tap to select folder", size=10, color="#38bdf8"),
-                                on_click=on_video_click,
-                            )
-                        )
+        picker_search.on_change = lambda ev: rebuild_list()
 
-            current_path_text.value = f"{c_path} | 📁 {found_dirs} folders • 🎬 {found_vids} videos"
-            if found_dirs == 0 and found_vids == 0:
-                folder_list_view.controls.append(
-                    ft.Text("No video files or folders found here. Tap 'Up one level' or choose another directory.", size=12, color="#94a3b8")
-                )
-        except Exception as ex:
-            folder_list_view.controls.append(
-                ft.Text(f"Cannot access folder: {ex}", color="#ef4444", size=12)
-            )
+        def select_all_vids(ev):
+            temp_selected.clear()
+            temp_selected.update(v["url_rel"] for v in vids)
+            rebuild_list()
 
-    def on_select_current_folder(e):
-        dir_input.value = browse_state["path"]
-        if hasattr(page, "pop_dialog"):
-            try: page.pop_dialog()
-            except Exception: pass
-        if folder_dialog:
-            folder_dialog.open = False
-        update_folder_stats()
-        notify(f"Selected: {dir_input.value}")
+        def clear_all_vids(ev):
+            temp_selected.clear()
+            rebuild_list()
 
-    def on_cancel_dialog(e):
-        if hasattr(page, "pop_dialog"):
-            try: page.pop_dialog()
-            except Exception: pass
-        if folder_dialog:
-            folder_dialog.open = False
-        page.update()
+        def apply_selection(ev):
+            if len(temp_selected) == len(vids):
+                selection_state["selected"] = None
+            else:
+                selection_state["selected"] = set(temp_selected)
+            safe_close_dialog(dlg)
+            refresh_video_library()
+            count_txt = "all" if selection_state["selected"] is None else str(len(selection_state["selected"]))
+            notify(f"Selected {count_txt} video(s) for streaming.")
 
-    def open_browse_dialog(e):
-        nonlocal folder_dialog
-        init_p = dir_input.value.strip() if dir_input.value else get_default_media_dir()
-        if not Path(init_p).exists():
-            init_p = get_default_media_dir()
-        browse_state["path"] = init_p
-        refresh_folder_list()
-
-        folder_dialog = ft.AlertDialog(
-            title=ft.Text("Select Video Folder", size=16, weight=ft.FontWeight.BOLD),
+        dlg = ft.AlertDialog(
+            title=ft.Row([
+                ft.Icon(ft.Icons.VIDEO_LIBRARY_ROUNDED, color="#f59e0b", size=22),
+                ft.Text("Select Videos Only", size=16, weight=ft.FontWeight.BOLD, color="#ffffff"),
+            ], spacing=8),
             content=ft.Container(
                 content=ft.Column([
-                    current_path_text,
-                    ft.Divider(color="#233554", height=1),
-                    folder_list_view,
+                    picker_count,
+                    picker_search,
+                    ft.Row([
+                        ft.TextButton(content=ft.Text("Select All", size=11, color="#f59e0b"), on_click=select_all_vids),
+                        ft.TextButton(content=ft.Text("Clear", size=11, color="#8b95ad"), on_click=clear_all_vids),
+                    ], spacing=4),
+                    ft.Divider(color="#1f273a", height=1),
+                    picker_list,
                 ], spacing=6),
-                width=340,
-                height=320,
+                width=350, height=390,
             ),
             actions=[
-                ft.TextButton("Cancel", on_click=on_cancel_dialog),
-                ft.FilledButton("Select This Folder", on_click=on_select_current_folder),
+                ft.TextButton(content=ft.Text("Cancel", color="#8b95ad"), on_click=lambda ev: safe_close_dialog(dlg)),
+                ft.FilledButton(
+                    content=ft.Text("Done", color="#111111", weight=ft.FontWeight.BOLD),
+                    bgcolor="#f59e0b",
+                    on_click=apply_selection,
+                ),
             ],
             actions_alignment=ft.MainAxisAlignment.END,
         )
-        if hasattr(page, "show_dialog"):
-            page.show_dialog(folder_dialog)
-        else:
-            page.dialog = folder_dialog
-            folder_dialog.open = True
-            page.update()
+        rebuild_list()
+        safe_show_dialog(dlg)
 
-    browse_btn = ft.IconButton(
-        icon=ft.Icons.FOLDER_OPEN,
-        tooltip="Browse Folders",
-        icon_color="#38bdf8",
-        on_click=open_browse_dialog,
+    def set_scan_preset(label: str, path_str: str):
+        selection_state["root"] = path_str
+        selection_state["selected"] = None
+        refresh_video_library()
+        notify(f"Scanning {label} (videos only)")
+
+    movies_p = "/storage/emulated/0/Movies" if is_android else str(Path.home() / "Videos")
+    download_p = "/storage/emulated/0/Download" if is_android else str(Path.home() / "Downloads")
+    dcim_p = "/storage/emulated/0/DCIM" if is_android else str(Path.home() / "Pictures")
+    all_p = "/storage/emulated/0" if is_android else str(Path.home())
+
+    select_videos_btn = ft.FilledButton(
+        content=ft.Row([
+            ft.Icon(ft.Icons.CHECK_BOX_OUTLINED, color="#111111", size=18),
+            ft.Text("Select Videos", size=12, weight=ft.FontWeight.BOLD, color="#111111"),
+        ], spacing=6, alignment=ft.MainAxisAlignment.CENTER),
+        bgcolor="#f59e0b",
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+        on_click=open_video_picker,
+        expand=True,
+    )
+    rescan_btn = ft.FilledButton(
+        content=ft.Row([
+            ft.Icon(ft.Icons.REFRESH_ROUNDED, color="#f4f6fb", size=18),
+            ft.Text("Rescan", size=12, weight=ft.FontWeight.W_600, color="#f4f6fb"),
+        ], spacing=6, alignment=ft.MainAxisAlignment.CENTER),
+        bgcolor="#191f2e",
+        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+        on_click=lambda e: (refresh_video_library(), notify("Rescanned video library.")),
     )
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 5. STORAGE & BACKGROUND STREAMING HELP CARD
-    # ──────────────────────────────────────────────────────────────────────────
-    perm_guide_card = ft.Container(
+    preset_row = ft.Row([
+        ft.TextButton(content=ft.Text("All Storage", size=11, color="#f59e0b"), on_click=lambda e: set_scan_preset("All Storage", all_p)),
+        ft.TextButton(content=ft.Text("Movies", size=11, color="#cbd5e1"), on_click=lambda e: set_scan_preset("Movies", movies_p)),
+        ft.TextButton(content=ft.Text("Download", size=11, color="#cbd5e1"), on_click=lambda e: set_scan_preset("Download", download_p)),
+        ft.TextButton(content=ft.Text("DCIM", size=11, color="#cbd5e1"), on_click=lambda e: set_scan_preset("DCIM", dcim_p)),
+    ], wrap=True, spacing=2)
+
+    perm_card = ft.Container(
         content=ft.Column([
             ft.Row([
-                ft.Icon(ft.Icons.SECURITY, color="#f59e0b", size=18),
-                ft.Text("Storage & Background Permission Guide", weight=ft.FontWeight.BOLD, size=12, color="#f59e0b"),
-            ], spacing=6),
-            ft.Text("• Allow 7Stream to find all video files on your phone.", size=11, color="#cbd5e1"),
-            ft.Text("• Set battery to Unrestricted so streaming never sleeps.", size=11, color="#94a3b8"),
-            ft.Row([
-                ft.FilledButton(
-                    "🔑 Grant Storage Access",
-                    bgcolor="#2563eb",
-                    color="#ffffff",
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=trigger_direct_permission_request,
-                ),
-                ft.FilledButton(
-                    "⚡ Background Streaming",
-                    bgcolor="#1e293b",
-                    color="#38bdf8",
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=open_battery_settings,
-                ),
-                ft.FilledButton(
-                    "🔄 Rescan",
-                    bgcolor="#1e293b",
-                    color="#ffffff",
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=lambda e: (update_folder_stats(), notify("Rescanned storage.")),
-                ),
-            ], wrap=True, spacing=6, alignment=ft.MainAxisAlignment.END),
-        ], spacing=6),
-        bgcolor="#14170d",
-        padding=12,
-        border_radius=12,
-        border=make_border("#423512"),
+                perm_badge_icon,
+                ft.Column([perm_badge_title, perm_badge_sub], spacing=1, expand=True),
+            ], spacing=10),
+            ft.Row([perm_allow_btn, perm_battery_btn, perm_settings_btn], wrap=True, spacing=8),
+        ], spacing=8),
+        bgcolor="#191f2e", padding=12, border_radius=12, border=make_border("#2a344c"),
     )
 
     media_hub_card = ft.Container(
         content=ft.Column([
-            ft.Text("MEDIA LIBRARY & STORAGE", size=10, weight=ft.FontWeight.BOLD, color="#64748b"),
-            radar_pill,
-            ft.Row([dir_input, browse_btn], spacing=4),
+            ft.Text("VIDEO LIBRARY (VIDEOS ONLY)", size=10, weight=ft.FontWeight.BOLD, color="#8b95ad"),
+            radar_box,
+            ft.Row([select_videos_btn, rescan_btn], spacing=8),
             preset_row,
             ft.Row([
                 port_input,
-                ft.Text("Port (default 8080).", size=11, color="#64748b", expand=True),
-            ], spacing=8, alignment=ft.MainAxisAlignment.START),
-            perm_guide_card,
+                ft.Text("Streaming port (default 8080)", size=11, color="#8b95ad", expand=True),
+            ], spacing=10),
+            perm_card,
         ], spacing=10),
-        bgcolor="#0d1424",
-        padding=16,
-        border_radius=16,
-        border=make_border("#1e2d4a"),
+        bgcolor="#131722", padding=15, border_radius=16, border=make_border("#1f273a"),
     )
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # 6. MAIN POWER / TOGGLE BUTTON
-    # ──────────────────────────────────────────────────────────────────────────
-    start_stop_btn = ft.FilledButton(
-        "▶   START STREAMING SERVER",
-        bgcolor="#2563eb",
-        color="#ffffff",
-        height=52,
-        style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=14)),
+    # ── 5. DYNAMIC Animated Start / Stop Server Button ──
+    btn_icon_ctrl = ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, color="#111111", size=24)
+    btn_spinner = ft.ProgressRing(width=18, height=18, stroke_width=2.5, color="#111111", visible=False)
+    btn_title_ctrl = ft.Text("START STREAMING SERVER", size=14, weight=ft.FontWeight.W_900, color="#111111")
+    btn_sub_ctrl = ft.Text("Tap to go live on Hotspot / Wi-Fi", size=10, weight=ft.FontWeight.W_600, color="#291d05")
+
+    start_stop_container = ft.Container(
+        content=ft.Row([
+            btn_spinner,
+            btn_icon_ctrl,
+            ft.Column([btn_title_ctrl, btn_sub_ctrl], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+        ], spacing=10, alignment=ft.MainAxisAlignment.CENTER),
+        height=60,
+        border_radius=16,
+        bgcolor="#f59e0b",
+        border=make_border("#fbbf24", 1.5),
+        alignment=ft.Alignment(0, 0),
+        animate=ft.Animation(260, ft.AnimationCurve.EASE_OUT),
+        ink=True,
     )
+
+    def apply_server_ui_state(state: str):
+        if state == "starting":
+            btn_spinner.visible = True
+            btn_icon_ctrl.visible = False
+            btn_title_ctrl.value = "STARTING SERVER..."
+            btn_title_ctrl.color = "#111111"
+            btn_sub_ctrl.value = "Preparing media stream"
+            btn_sub_ctrl.color = "#3b2f0b"
+            start_stop_container.bgcolor = "#fbbf24"
+            start_stop_container.border = make_border("#fde68a", 1.5)
+            status_pill_dot.bgcolor = "#fbbf24"
+            status_pill_text.value = "STARTING"
+            status_pill_text.color = "#fbbf24"
+            status_pill.bgcolor = "#2d2204"
+            status_pill.border = make_border("#78350f")
+        elif state == "live":
+            btn_spinner.visible = False
+            btn_icon_ctrl.visible = True
+            btn_icon_ctrl.name = ft.Icons.STOP_ROUNDED
+            btn_icon_ctrl.color = "#ffffff"
+            btn_title_ctrl.value = "STOP SERVER"
+            btn_title_ctrl.color = "#ffffff"
+            btn_sub_ctrl.value = f"LIVE at {url_display.value}"
+            btn_sub_ctrl.color = "#fecaca"
+            start_stop_container.bgcolor = "#dc2626"
+            start_stop_container.border = make_border("#ef4444", 1.5)
+            status_pill_dot.bgcolor = "#22c55e"
+            status_pill_text.value = "LIVE"
+            status_pill_text.color = "#22c55e"
+            status_pill.bgcolor = "#052e16"
+            status_pill.border = make_border("#166534")
+            port_input.disabled = True
+            select_videos_btn.disabled = True
+        else:
+            btn_spinner.visible = False
+            btn_icon_ctrl.visible = True
+            btn_icon_ctrl.name = ft.Icons.PLAY_ARROW_ROUNDED
+            btn_icon_ctrl.color = "#111111"
+            btn_title_ctrl.value = "START STREAMING SERVER"
+            btn_title_ctrl.color = "#111111"
+            btn_sub_ctrl.value = "Tap to go live on Hotspot / Wi-Fi"
+            btn_sub_ctrl.color = "#291d05"
+            start_stop_container.bgcolor = "#f59e0b"
+            start_stop_container.border = make_border("#fbbf24", 1.5)
+            status_pill_dot.bgcolor = "#8b95ad"
+            status_pill_text.value = "OFFLINE"
+            status_pill_text.color = "#8b95ad"
+            status_pill.bgcolor = "#131722"
+            status_pill.border = make_border("#1f273a")
+            port_input.disabled = False
+            select_videos_btn.disabled = False
+        page.update()
 
     def toggle_server(e):
-        if not server.is_running:
-            try:
-                port_num = int((port_input.value or "8080").strip())
-            except ValueError:
-                notify("Port must be a valid number (e.g. 8080)")
-                return
+        if selection_state["is_busy"]:
+            return
+        selection_state["is_busy"] = True
+        try:
+            if not server.is_running:
+                try:
+                    port_num = int((port_input.value or "8080").strip())
+                except ValueError:
+                    notify("Port must be a valid number (e.g. 8080)")
+                    return
 
-            media_path = (dir_input.value or "").strip()
-            if not media_path:
-                notify("Please select a video folder path first")
-                return
-
-            server.set_config(media_path, port_num)
-            success, msg = server.start()
-            if success:
-                status_pill_dot.bgcolor = "#00e676"
-                status_pill_text.value = "LIVE"
-                status_pill_text.color = "#00e676"
-                status_pill.bgcolor = "#052e16"
-                status_pill.border = make_border("#14532d")
-
-                start_stop_btn.text = "⏹   STOP SERVER"
-                start_stop_btn.bgcolor = "#dc2626"
-
-                dir_input.disabled = True
-                port_input.disabled = True
-                browse_btn.disabled = True
-                notify("🟢 7Stream Server is LIVE! Stream to your TV or laptop now.")
+                apply_server_ui_state("starting")
+                server.set_config(selection_state["root"], port_num, selection_state["selected"])
+                ok, msg = server.start()
+                if ok:
+                    update_url_and_qr()
+                    apply_server_ui_state("live")
+                    notify(f"🟢 LIVE! Open {url_display.value} on your laptop or TV")
+                else:
+                    apply_server_ui_state("offline")
+                    notify(f"Failed to start: {msg}")
             else:
-                notify(f"Failed to start: {msg}")
-        else:
-            server.stop()
-            status_pill_dot.bgcolor = "#94a3b8"
-            status_pill_text.value = "OFFLINE"
-            status_pill_text.color = "#94a3b8"
-            status_pill.bgcolor = "#141c2e"
-            status_pill.border = make_border("#233554")
+                server.stop()
+                apply_server_ui_state("offline")
+                notify("Server stopped.")
+        finally:
+            selection_state["is_busy"] = False
 
-            start_stop_btn.text = "▶   START STREAMING SERVER"
-            start_stop_btn.bgcolor = "#2563eb"
+    start_stop_container.on_click = toggle_server
 
-            dir_input.disabled = False
-            port_input.disabled = False
-            browse_btn.disabled = False
-            notify("Server stopped.")
-
-        page.update()
-
-    start_stop_btn.on_click = toggle_server
-
-    # Trigger initial scan
-    update_folder_stats()
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # 7. FIRST-TIME INSTALL PERMISSION POPUP DIALOG
-    # ──────────────────────────────────────────────────────────────────────────
-    first_launch_perm_dialog = None
-
-    def close_first_perm_dialog(e=None):
-        nonlocal first_launch_perm_dialog
-        if hasattr(page, "pop_dialog"):
-            try: page.pop_dialog()
-            except Exception: pass
-        if first_launch_perm_dialog:
-            first_launch_perm_dialog.open = False
-        update_folder_stats()
-        page.update()
-
-    def on_grant_permission_clicked(e):
-        close_first_perm_dialog()
-        trigger_direct_permission_request()
-
-    first_launch_perm_dialog = ft.AlertDialog(
-        modal=True,
-        title=ft.Row([
-            ft.Icon(ft.Icons.SECURITY_ROUNDED, color="#38bdf8", size=26),
-            ft.Text("Storage Permission", size=16, weight=ft.FontWeight.BOLD, color="#ffffff"),
-        ], spacing=8),
-        content=ft.Container(
-            content=ft.Column([
-                ft.Text("Welcome to 7Stream by Salman Sarod!", size=13, weight=ft.FontWeight.BOLD, color="#38bdf8"),
-                ft.Text(
-                    "To stream videos to your TV or PC, 7Stream needs access to your device storage.",
-                    size=12, color="#cbd5e1",
-                ),
-                ft.Container(height=6),
-                ft.Container(
-                    content=ft.Row([
-                        ft.Icon(ft.Icons.CHECK_CIRCLE, color="#22c55e", size=16),
-                        ft.Text("Tap below to allow storage access directly", size=11, color="#22c55e", weight=ft.FontWeight.W_500),
-                    ], spacing=6),
-                    bgcolor="#052e16",
-                    padding=8,
-                    border_radius=8,
-                    border=make_border("#14532d"),
-                ),
-            ], spacing=6, tight=True),
-            width=310,
-        ),
-        actions=[
-            ft.TextButton("Later", on_click=close_first_perm_dialog),
-            ft.FilledButton(
-                "Allow Storage Access",
-                bgcolor="#2563eb",
-                color="#ffffff",
-                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                on_click=on_grant_permission_clicked,
-            ),
-        ],
-        actions_alignment=ft.MainAxisAlignment.END,
-    )
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # 8. ASSEMBLE PAGE
-    # ──────────────────────────────────────────────────────────────────────────
+    # ── 6. Assemble Page ──
     page.add(
         ft.Column([
             top_header,
@@ -2737,33 +3251,16 @@ def build_app(page: ft.Page):
             broadcast_deck,
             media_hub_card,
             ft.Container(
-                content=start_stop_btn,
-                alignment=ft.Alignment(0, 0),
-                padding=ft.Padding(top=6, bottom=24, left=0, right=0),
+                content=start_stop_container,
+                padding=ft.Padding(top=4, bottom=24, left=0, right=0),
             ),
         ], spacing=14, scroll=ft.ScrollMode.AUTO)
     )
 
-    # Check if this is an Android device with ungranted / restricted storage
+    # Initial scan & automatic smooth native permission popup on Android launch!
+    refresh_video_library()
     if is_android:
-        needs_permission = False
-        try:
-            cand_p = Path("/storage/emulated/0/Movies")
-            if not cand_p.exists() or len(list(os.scandir(cand_p))) == 0:
-                # Also check Downloads
-                dl_p = Path("/storage/emulated/0/Download")
-                if not dl_p.exists() or len(list(os.scandir(dl_p))) == 0:
-                    needs_permission = True
-        except Exception:
-            needs_permission = True
-
-        if needs_permission:
-            if hasattr(page, "show_dialog"):
-                page.show_dialog(first_launch_perm_dialog)
-            else:
-                page.dialog = first_launch_perm_dialog
-                first_launch_perm_dialog.open = True
-                page.update()
+        page.run_task(check_and_request_permissions, True)
 
 
 def main(page: ft.Page):
@@ -2777,4 +3274,3 @@ if __name__ == "__main__":
         ft.app(target=main)
     else:
         raise RuntimeError("No recognized Flet application runner found.")
-
